@@ -5,6 +5,8 @@
 
 > 当前版本 **v0.4.0**：新增楼主可以一直写的「楼主开始写」与临时楼主身份、用户发图给模型看图回答、串号与可点击的跨帖引用、手动生成周报。  
 > 设计来由见 [docs/设计文档.md](docs/设计文档.md)，版本记录在文档后半部分。
+>
+> **Android 手机版**在 `android` 分支：Capacitor 8 前端 + Chaquopy 嵌入式 Python，复用同一套后端，快捷键改成点按按钮。构建与限制见 [mobile/README.md](mobile/README.md)。
 
 ## 启动
 
@@ -129,7 +131,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-当前 **38 项测试全部通过**。v0.4 新增覆盖：
+当前 **41 项测试全部通过**。v0.4 新增覆盖：
 
 - 楼主续写保持同一 `author_id`/代号、不新建身份、临时 persona 进入提示词与串头、留住后 persona 成为初始简介且多楼历史保留；自己的串不能 AI 续写；
 - 图片校验（真实 PNG）、去重存储、回滚失败、多模态消息含 `image_url`（data URL 可解码回 PNG）、回复弹窗发图后 AI 收到图片；
@@ -149,6 +151,7 @@ src/island/
   contract.py       OpContinueBundle、WeeklyReportBundle 等
   tui/screens.py    串号、高亮引用点击、选楼定位、周报页 ReportsScreen、楼主开始写
   tui/modals.py     发新串/回复的图片路径输入
-tests/              38 项测试（test_v04.py / test_tui_v04.py 是本次新增）
+tests/              41 项测试（test_v04.py / test_tui_v04.py 是 v0.4 新增；test_mobile_api.py 是 Android 分支新增）
 docs/设计文档.md    设计稿 + v0.1–v0.4 追加记录
+mobile/            Capacitor Android 前端、Chaquopy 集成、手机版 README
 ```
