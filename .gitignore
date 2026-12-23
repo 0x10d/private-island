@@ -1,0 +1,10 @@
+.venv/
+.tmp/
+.wheels/
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+pip-*/
+pytest-of-*/
