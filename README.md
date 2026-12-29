@@ -174,13 +174,14 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-当前 **47 项测试全部通过**。v0.5 新增覆盖：
+当前 **48 项测试全部通过**。v0.5 新增覆盖：
 
 - `thread_cast` 的建立、串内 `memory` 的写入/保留、`cast` 代号只在本串可用、常驻保留与额外 resident 名额；
 - 回复岛民后 `thread_pending_replies` 强制同一位岛民用原代号回我的新楼（缺了进入修复重试）、成功后清除 pending、普通回复批次不允许全 `new`、`speaker_continue` 同身份/原楼/记忆校验、手动人数 1–30 与 payload 计数、提示词人数范围；
 - 输入框草稿续写的一次性调用、原文字保留追加、无 Key/空文本/坏 JSON 错误、不写数据库；
 - 周报 `W...` 周报号迁移/查找、模板设置与 `{scope}`/`{period}` 替换、空引用与假串号拒绝、最近周报进入其他版块岛民上下文、`>>周报号` 记录到 `report_citations`；
 - TUI 的 `a` 直接发言、`c` 让选中岛民接着写、`g` 人数弹窗、发新串/回复弹窗「接着写」按钮、`>>周报号` 跳转到对应周报、周报号显示；schema v5 与旧 v1 库迁移。
+- v0.5.1 启动热修回归：SQLite 连接始终使用内存临时表/排序（`PRAGMA temp_store = MEMORY`），即使系统 TEMP 指向不存在的目录，也能完成 `thread_cast` 回填；针对 Windows venv Python 无法在系统 TEMP 建文件导致 `unable to open database file` 的崩溃。
 
 v0.4 新增覆盖（仍通过）：
 
@@ -204,6 +205,6 @@ src/island/
   tui/screens.py    直接发言、接着写、人数弹窗入口、串内岛民列、周报号跳转、周报页 ReportsScreen
   tui/modals.py     草稿「接着写」、周报模板设置、发新串/回复输入框
   tui/management.py 人数选择弹窗 SummonScreen
-tests/              47 项测试（test_v05.py / test_tui_v05.py 是本次新增）
+tests/              48 项测试（test_v05.py / test_tui_v05.py 是本次新增）
 docs/设计文档.md    设计稿 + v0.1–v0.5 追加记录
 ```
