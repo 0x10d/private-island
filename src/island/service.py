@@ -11,6 +11,8 @@ from typing import Any
 
 from .contract import (
     BoardPromptBundle,
+    CastSpeaker,
+    MAX_REPLY_ITEMS,
     NewSpeaker,
     OpContinueBundle,
     RepliesBundle,
@@ -32,15 +34,17 @@ from .models import (
     PostView,
     Report,
     StylePreset,
+    ThreadCastMember,
     ThreadJobState,
     ThreadSummary,
     VisitItem,
 )
-from .util import new_id, new_thread_code, now_iso, parse_iso
+from .util import new_id, new_report_code, new_thread_code, now_iso, parse_iso
 
 
 OWNER_ID = "idm_owner"
 MAX_RESIDENT_PER_BATCH = 1
+DEFAULT_SUMMON_COUNT = 3
 
 
 class ServiceError(RuntimeError):
@@ -200,6 +204,23 @@ def _report(row: sqlite3.Row) -> Report:
         stats_json=row["stats_json"],
         created_at=row["created_at"],
         job_id=row["job_id"],
+        code=(row["code"] if "code" in row.keys() and row["code"] is not None else ""),
+    )
+
+
+def _cast(row: sqlite3.Row) -> ThreadCastMember:
+    return ThreadCastMember(
+        thread_id=row["thread_id"],
+        identity_id=row["identity_id"],
+        code=row["code"],
+        kind=row["kind"],
+        memory=row["memory"] or "",
+        post_count=int(row["post_count"] or 0),
+        first_spoke_at=row["first_spoke_at"],
+        last_spoke_at=row["last_spoke_at"],
+        is_op=bool(row["is_op"]),
+        pending=row["pending_target_no"] is not None,
+        pending_target_no=row["pending_target_no"],
     )
 
 
@@ -582,13 +603,15 @@ class IslandService:
                 raise ServiceError("这个串已经被删除。")
             if thread["stage"] != "published":
                 raise ServiceError("草稿串还没有成形，不能回复。")
+            target_author_id: str | None = None
             if reply_to_no is not None:
                 target = conn.execute(
-                    "SELECT 1 FROM posts WHERE thread_id = ? AND no = ? AND deleted_at IS NULL",
+                    "SELECT author_id FROM posts WHERE thread_id = ? AND no = ? AND deleted_at IS NULL",
                     (thread_id, reply_to_no),
                 ).fetchone()
                 if target is None:
                     raise ServiceError("要回复的楼层不存在或已经被删除。")
+                target_author_id = str(target["author_id"])
             next_no = conn.execute(
                 "SELECT COALESCE(MAX(no), 0) + 1 AS n FROM posts WHERE thread_id = ?", (thread_id,)
             ).fetchone()["n"]
@@ -602,6 +625,15 @@ class IslandService:
             if image_path:
                 self._attach_image(conn, post_id, image_path, now)
             self._record_body_references(conn, post_id, thread_id, body, strict=False)
+            if target_author_id is not None and target_author_id != OWNER_ID:
+                # Replying to an islander commits them to answer in the next growth batch.
+                self._ensure_cast(conn, thread_id, target_author_id, now)
+                conn.execute(
+                    "INSERT INTO thread_pending_replies (thread_id, identity_id, target_no, created_at) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT(thread_id, identity_id) DO UPDATE SET "
+                    "target_no = excluded.target_no, created_at = excluded.created_at",
+                    (thread_id, target_author_id, next_no, now),
+                )
             if auto_generate:
                 self._enqueue_growth(
                     conn,
@@ -1056,7 +1088,20 @@ class IslandService:
                 )
         return None
 
-    def request_manual_summon(self, thread_id: str) -> str:
+    def request_manual_summon(self, thread_id: str, count: int | None = None) -> str:
+        if count is None:
+            count = DEFAULT_SUMMON_COUNT
+        if isinstance(count, bool):
+            raise ServiceError("叫岛民的人数必须是整数。")
+        try:
+            numeric = float(count)
+        except (TypeError, ValueError) as exc:
+            raise ServiceError("叫岛民的人数必须是整数。") from exc
+        if not numeric.is_integer():
+            raise ServiceError("叫岛民的人数必须是整数。")
+        count = int(numeric)
+        if not 1 <= count <= MAX_REPLY_ITEMS:
+            raise ServiceError(f"一次可以让 1–{MAX_REPLY_ITEMS} 位岛民写。")
         with self.db.write() as conn:
             thread = conn.execute(
                 "SELECT stage, deleted_at FROM threads WHERE id = ?", (thread_id,)
@@ -1067,7 +1112,64 @@ class IslandService:
                 raise ServiceError("这个串已经被删除。")
             if thread["stage"] != "published":
                 raise ServiceError("草稿还没有成形，等它被打开后再召唤。")
-            return self._enqueue_growth(conn, thread_id, "manual_summon", advance=True)
+            job_id = self._enqueue_growth(conn, thread_id, "manual_summon", advance=True)
+            row = conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            try:
+                payload = json.loads(row["payload_json"] or "{}") if row is not None else {}
+            except ValueError:
+                payload = {}
+            payload["count"] = count
+            conn.execute(
+                "UPDATE jobs SET payload_json = ? WHERE id = ?",
+                (json.dumps(payload, ensure_ascii=False), job_id),
+            )
+            return job_id
+
+    def request_speaker_continue(self, thread_id: str, post_no: int) -> str:
+        """Ask one remembered islander to continue the thought in their No.N post."""
+        try:
+            post_no = int(post_no)
+        except (TypeError, ValueError) as exc:
+            raise ServiceError("要接着写的发言编号不正确。") from exc
+        now = now_iso()
+        with self.db.write() as conn:
+            thread = conn.execute(
+                "SELECT stage, deleted_at FROM threads WHERE id = ?", (thread_id,)
+            ).fetchone()
+            if thread is None or thread["deleted_at"] is not None:
+                raise ServiceError("找不到这个串，它可能已经被删除。")
+            if thread["stage"] != "published":
+                raise ServiceError("草稿还没有成形，等它长出来再让岛民接着写。")
+            post = conn.execute(
+                "SELECT p.id, p.author_id, i.kind AS author_kind FROM posts p "
+                "JOIN identities i ON i.id = p.author_id "
+                "WHERE p.thread_id = ? AND p.no = ? AND p.deleted_at IS NULL",
+                (thread_id, post_no),
+            ).fetchone()
+            if post is None:
+                raise ServiceError("要接着写的发言不存在或已经被删除。")
+            if post["author_id"] == OWNER_ID:
+                raise ServiceError("这是你自己写的发言。请在自己的发帖输入框里用「接着写」续写草稿。")
+            identity_id = str(post["author_id"])
+            self._ensure_cast(conn, thread_id, identity_id, now)
+            for row in conn.execute(
+                "SELECT id, payload_json FROM jobs WHERE kind = 'speaker_continue' "
+                "AND target_kind = 'thread' AND target_id = ? AND status IN ('queued', 'running')",
+                (thread_id,),
+            ).fetchall():
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except ValueError:
+                    payload = {}
+                if payload.get("identity_id") == identity_id:
+                    return str(row["id"])
+            return self._add_job(
+                conn,
+                "speaker_continue",
+                "thread",
+                thread_id,
+                {"identity_id": identity_id, "from_no": post_no},
+            )
 
     def get_thread_by_code(self, code: str) -> ThreadSummary:
         code = (code or "").strip().upper()
@@ -1078,6 +1180,14 @@ class IslandService:
         if row is None:
             raise ServiceError(f"找不到串号 {code}；它可能写错了或已经被删除。")
         return _thread(row)
+
+    def get_report_by_code(self, code: str) -> Report:
+        code = (code or "").strip().upper()
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM reports WHERE code = ?", (code,)).fetchone()
+        if row is None:
+            raise ServiceError(f"找不到周报号 {code}；它可能写错了。")
+        return _report(row)
 
     def reference_candidates(self, current_thread_id: str, limit: int = 20) -> list[ThreadSummary]:
         """Recent published threads (all boards) the model may cite by code."""
@@ -1260,11 +1370,30 @@ class IslandService:
         with self.db.read() as conn:
             rows = conn.execute(
                 _IDENTITY_SELECT
-                + " WHERE i.id IN (SELECT DISTINCT author_id FROM posts WHERE thread_id = ? AND deleted_at IS NULL) "
-                "AND i.kind != 'owner' ORDER BY i.created_at",
+                + " JOIN thread_cast c ON c.identity_id = i.id "
+                "WHERE c.thread_id = ? AND i.kind != 'owner' ORDER BY c.first_spoke_at, i.created_at",
                 (thread_id,),
             ).fetchall()
         return [_identity(row) for row in rows]
+
+    def list_thread_cast(self, thread_id: str) -> list[ThreadCastMember]:
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT c.thread_id, c.identity_id, c.memory, c.first_spoke_at, c.last_spoke_at, "
+                "i.code AS code, i.kind AS kind, "
+                "(SELECT COUNT(*) FROM posts p WHERE p.thread_id = c.thread_id "
+                "AND p.author_id = c.identity_id AND p.deleted_at IS NULL) AS post_count, "
+                "CASE WHEN t.author_id = c.identity_id THEN 1 ELSE 0 END AS is_op, "
+                "pr.target_no AS pending_target_no "
+                "FROM thread_cast c JOIN identities i ON i.id = c.identity_id "
+                "JOIN threads t ON t.id = c.thread_id "
+                "LEFT JOIN thread_pending_replies pr "
+                "ON pr.thread_id = c.thread_id AND pr.identity_id = c.identity_id "
+                "WHERE c.thread_id = ? AND i.kind != 'owner' AND t.deleted_at IS NULL "
+                "ORDER BY c.first_spoke_at, i.created_at",
+                (thread_id,),
+            ).fetchall()
+        return [_cast(row) for row in rows]
 
     def get_history(self, identity_id: str) -> list[HistoryItem]:
         with self.db.read() as conn:
@@ -1308,6 +1437,11 @@ class IslandService:
                 "ORDER BY last_activity_at DESC LIMIT 1",
                 (identity_id,),
             ).fetchone()
+            cast_memory_row = conn.execute(
+                "SELECT c.memory FROM thread_cast c JOIN threads t ON t.id = c.thread_id "
+                "WHERE c.identity_id = ? AND c.memory != '' ORDER BY c.last_spoke_at DESC LIMIT 1",
+                (identity_id,),
+            ).fetchone()
             conn.execute(
                 "UPDATE identities SET kind = 'resident', state = 'active', retired_at = NULL WHERE id = ?",
                 (identity_id,),
@@ -1317,7 +1451,12 @@ class IslandService:
             ).fetchone()
             if exists is None:
                 interests = [board_row["name"]] if board_row is not None else []
-                initial_bio = str(persona_row["op_persona"]).strip()[:800] if persona_row is not None else ""
+                if persona_row is not None:
+                    initial_bio = str(persona_row["op_persona"]).strip()[:800]
+                elif cast_memory_row is not None:
+                    initial_bio = str(cast_memory_row["memory"]).strip()[:800]
+                else:
+                    initial_bio = ""
                 conn.execute(
                     "INSERT INTO resident_profiles (identity_id, bio, traits_json, voice, interests_json, memory_md, updated_at) "
                     "VALUES (?, ?, '[]', '', ?, '', ?)",
@@ -1555,7 +1694,7 @@ class IslandService:
     ) -> None:
         """Validate against live data and write content + job state atomically."""
         with self.db.write() as conn:
-            if job.kind in ("initial_replies", "after_my_reply", "manual_summon"):
+            if job.kind in ("initial_replies", "after_my_reply", "manual_summon", "speaker_continue"):
                 if not isinstance(bundle, RepliesBundle):
                     raise BundleError("这个任务需要 kind=replies 的动作包。")
                 self._apply_replies(conn, job, bundle, usage, model, prompt_version)
@@ -1624,6 +1763,69 @@ class IslandService:
                 return code
         raise ServiceError("无法分配新的串号。")
 
+    @staticmethod
+    def _allocate_report_code(conn: sqlite3.Connection) -> str:
+        for _ in range(1000):
+            code = new_report_code()
+            clash_thread = conn.execute("SELECT 1 FROM threads WHERE code = ?", (code,)).fetchone()
+            clash_report = conn.execute("SELECT 1 FROM reports WHERE code = ?", (code,)).fetchone()
+            if clash_thread is None and clash_report is None:
+                return code
+        raise ServiceError("无法分配新的周报号。")
+
+    @staticmethod
+    def _remember_cast(
+        conn: sqlite3.Connection,
+        thread_id: str,
+        identity_id: str,
+        now: str,
+        *,
+        memory: str | None = None,
+    ) -> None:
+        """Remember an islander inside this thread, preserving/updating its memory."""
+        identity = conn.execute("SELECT kind FROM identities WHERE id = ?", (identity_id,)).fetchone()
+        if identity is None or identity["kind"] == "owner":
+            return
+        memory_text = (memory or "").strip()[:400]
+        conn.execute(
+            "INSERT INTO thread_cast (thread_id, identity_id, memory, first_spoke_at, last_spoke_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(thread_id, identity_id) DO UPDATE SET "
+            "last_spoke_at = excluded.last_spoke_at, "
+            "memory = CASE WHEN excluded.memory != '' THEN excluded.memory ELSE thread_cast.memory END",
+            (thread_id, identity_id, memory_text, now, now),
+        )
+
+    @staticmethod
+    def _ensure_cast(
+        conn: sqlite3.Connection, thread_id: str, identity_id: str, now: str
+    ) -> None:
+        identity = conn.execute("SELECT kind FROM identities WHERE id = ?", (identity_id,)).fetchone()
+        if identity is None or identity["kind"] == "owner":
+            return
+        conn.execute(
+            "INSERT OR IGNORE INTO thread_cast "
+            "(thread_id, identity_id, memory, first_spoke_at, last_spoke_at) VALUES (?, ?, '', ?, ?)",
+            (thread_id, identity_id, now, now),
+        )
+
+    @staticmethod
+    def _pending_rows(conn: sqlite3.Connection, thread_id: str) -> list[sqlite3.Row]:
+        # Drop stale entries whose target owner post has since been deleted.
+        conn.execute(
+            "DELETE FROM thread_pending_replies WHERE thread_id = ? AND NOT EXISTS ("
+            "SELECT 1 FROM posts p WHERE p.thread_id = thread_pending_replies.thread_id "
+            "AND p.no = thread_pending_replies.target_no AND p.deleted_at IS NULL)",
+            (thread_id,),
+        )
+        return conn.execute(
+            "SELECT pr.thread_id, pr.identity_id, pr.target_no, pr.created_at, "
+            "i.code AS code, i.kind AS kind, i.state AS state "
+            "FROM thread_pending_replies pr JOIN identities i ON i.id = pr.identity_id "
+            "WHERE pr.thread_id = ? ORDER BY pr.created_at, pr.rowid",
+            (thread_id,),
+        ).fetchall()
+
     @property
     def images_dir(self) -> Path:
         return self.db.path.parent / "images"
@@ -1650,7 +1852,14 @@ class IslandService:
     def data_url_for_attachment(self, attachment: Attachment) -> str:
         return image_data_url(self.images_dir, attachment.stored_name, attachment.mime)
 
-    def _resolve_speaker(self, conn: sqlite3.Connection, speaker: Any, now: str) -> str:
+    def _resolve_speaker(
+        self,
+        conn: sqlite3.Connection,
+        speaker: Any,
+        now: str,
+        *,
+        thread_id: str | None = None,
+    ) -> str:
         if isinstance(speaker, NewSpeaker):
             identity_id = new_id("idm")
             code = self._allocate_code(conn)
@@ -1668,6 +1877,20 @@ class IslandService:
                 raise BundleError(f"常驻岛民代号不在名册中：{speaker.code}")
             if row["state"] != "active":
                 raise BundleError(f"常驻岛民当前不可发言：{speaker.code}")
+            return str(row["id"])
+        if isinstance(speaker, CastSpeaker):
+            if not thread_id:
+                raise BundleError("还没有记住哪一位是本串岛民；这里不能用 cast。")
+            row = conn.execute(
+                "SELECT i.id, i.kind, i.state FROM identities i "
+                "JOIN thread_cast c ON c.identity_id = i.id "
+                "WHERE c.thread_id = ? AND i.code = ?",
+                (thread_id, speaker.code),
+            ).fetchone()
+            if row is None:
+                raise BundleError(f"{speaker.code} 不是本串记住的岛民；只能用本串【岛民】列表中的 cast 代号。")
+            if row["kind"] != "ephemeral":
+                raise BundleError(f"{speaker.code} 已经是常驻岛民，请改用 resident。")
             return str(row["id"])
         raise BundleError("无法识别的发言者类型。")
 
@@ -1704,8 +1927,21 @@ class IslandService:
                     "SELECT id FROM threads WHERE code = ? AND deleted_at IS NULL", (code,)
                 ).fetchone()
                 if row is None:
+                    report_row = conn.execute(
+                        "SELECT id FROM reports WHERE code = ?", (code,)
+                    ).fetchone()
+                    if report_row is not None:
+                        if match.group(2):
+                            if strict:
+                                raise BundleError(f"周报没有楼层，不能用 >>{code}/No.N：{match.group(0)}")
+                            continue
+                        conn.execute(
+                            "INSERT OR IGNORE INTO report_citations (post_id, report_id) VALUES (?, ?)",
+                            (post_id, report_row["id"]),
+                        )
+                        continue
                     if strict:
-                        raise BundleError(f"正文引用了不存在的串号：>>{code}")
+                        raise BundleError(f"正文引用了不存在的串号或周报号：>>{code}")
                     continue
                 target_thread_id = str(row["id"])
                 target_no = int(match.group(2)) if match.group(2) else 1
@@ -1732,12 +1968,13 @@ class IslandService:
         next_no: int,
         job: Job,
         now: str,
-    ) -> None:
+    ) -> list[dict[str, Any]]:
         ref_to_no = {item.ref: next_no + i for i, item in enumerate(items)}
+        inserted: list[dict[str, Any]] = []
         for offset, item in enumerate(items):
             if item.reply_to == item.ref:
                 raise BundleError(f"回复不能引用自己：{item.ref}")
-            author_id = self._resolve_speaker(conn, item.speaker, now)
+            author_id = self._resolve_speaker(conn, item.speaker, now, thread_id=thread_id)
             reply_to = (
                 self._resolve_ref(item.reply_to, ref_to_no, existing_numbers)
                 if item.reply_to is not None
@@ -1767,6 +2004,17 @@ class IslandService:
                     (post_id, thread_id, quoted_no),
                 )
             self._record_body_references(conn, post_id, thread_id, item.body, strict=True)
+            self._remember_cast(conn, thread_id, author_id, now, memory=item.memory)
+            inserted.append(
+                {
+                    "post_id": post_id,
+                    "no": next_no + offset,
+                    "author_id": author_id,
+                    "reply_to": reply_to,
+                    "speaker": item.speaker,
+                }
+            )
+        return inserted
 
     def _apply_replies(
         self,
@@ -1786,16 +2034,36 @@ class IslandService:
             raise BundleError("目标串已被删除。")
         if thread["stage"] != "published":
             raise BundleError("目标串还是草稿，不能追加回复。")
-        if self._resident_count([item.speaker for item in bundle.items]) > MAX_RESIDENT_PER_BATCH:
-            raise BundleError(f"一批回复最多只能有 {MAX_RESIDENT_PER_BATCH} 位常驻岛民。")
+        try:
+            payload = json.loads(job.payload_json or "{}")
+        except ValueError:
+            payload = {}
+        pending = [] if job.kind == "speaker_continue" else self._pending_rows(conn, job.target_id)
+        resident_cap = MAX_RESIDENT_PER_BATCH + sum(1 for row in pending if row["kind"] == "resident")
+        if self._resident_count([item.speaker for item in bundle.items]) > resident_cap:
+            raise BundleError(
+                f"一批回复最多只能有 {resident_cap} 位常驻岛民（含必须回应的岛民）。"
+            )
         existing = {
             int(row["no"])
             for row in conn.execute("SELECT no FROM posts WHERE thread_id = ?", (job.target_id,)).fetchall()
         }
         if not existing:
             raise BundleError("目标串还没有一楼。")
+        cast_before = int(
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM thread_cast WHERE thread_id = ?", (job.target_id,)
+            ).fetchone()["n"]
+        )
+        if job.kind == "speaker_continue":
+            if not payload.get("identity_id") or not payload.get("from_no"):
+                raise BundleError("「接着写」任务缺少目标岛民或原楼号。")
+            if len(bundle.items) != 1:
+                raise BundleError("「接着写」一次只写一条发言。")
+            if isinstance(bundle.items[0].speaker, NewSpeaker):
+                raise BundleError("「接着写」不能换成一个新岛民；必须用原岛民的代号。")
         now = now_iso()
-        self._insert_reply_items(
+        inserted = self._insert_reply_items(
             conn,
             thread_id=job.target_id,
             items=bundle.items,
@@ -1804,6 +2072,40 @@ class IslandService:
             job=job,
             now=now,
         )
+        if job.kind == "speaker_continue":
+            target_identity = str(payload.get("identity_id"))
+            from_no = int(payload.get("from_no"))
+            row = inserted[0]
+            if row["author_id"] != target_identity:
+                raise BundleError("「接着写」必须由原来那位岛民发言，不能换人。")
+            if row["reply_to"] != from_no:
+                raise BundleError(f"「接着写」必须以 No.{from_no} 为回复对象：reply_to 填 \"no:{from_no}\"。")
+        else:
+            for pending_row in pending:
+                target_identity = str(pending_row["identity_id"])
+                target_no = int(pending_row["target_no"])
+                if not any(
+                    item["author_id"] == target_identity and item["reply_to"] == target_no
+                    for item in inserted
+                ):
+                    if pending_row["kind"] == "resident":
+                        speaker_hint = '{"type":"resident","code":"%s"}' % pending_row["code"]
+                    else:
+                        speaker_hint = '{"type":"cast","code":"%s"}' % pending_row["code"]
+                    raise BundleError(
+                        f"【必须回应】{pending_row['code']} 正等着「我」在 No.{target_no} 的回复。"
+                        f"请在 items 中加入一条 as={speaker_hint}、reply_to=\"no:{target_no}\" 的回复。"
+                    )
+            if job.kind == "after_my_reply" and not pending and cast_before > 0:
+                if all(isinstance(item.speaker, NewSpeaker) for item in bundle.items):
+                    raise BundleError(
+                        "本串已经有记住的岛民了；回复「我」时至少让一位 cast 或 resident 用原代号接话，不要全部用 new。"
+                    )
+            for pending_row in pending:
+                conn.execute(
+                    "DELETE FROM thread_pending_replies WHERE thread_id = ? AND identity_id = ? AND target_no = ?",
+                    (job.target_id, pending_row["identity_id"], pending_row["target_no"]),
+                )
         conn.execute(
             "UPDATE threads SET last_activity_at = ?, initial_generated = 1 WHERE id = ?",
             (now, job.target_id),
@@ -1840,6 +2142,7 @@ class IslandService:
             (op_id, job.target_id, author_id, bundle.body, job.id, now),
         )
         self._record_body_references(conn, op_id, job.target_id, bundle.body, strict=True)
+        self._remember_cast(conn, job.target_id, author_id, now)
         conn.execute(
             "UPDATE threads SET author_id = ?, stage = 'published', initial_generated = 1, "
             "opened_at = COALESCE(opened_at, ?), last_activity_at = ? WHERE id = ?",
@@ -1949,6 +2252,9 @@ class IslandService:
         )
         self._record_body_references(conn, post_id, job.target_id, bundle.body, strict=True)
         persona = bundle.persona.strip()[:400]
+        self._remember_cast(
+            conn, job.target_id, str(thread["author_id"]), now, memory=persona or None
+        )
         conn.execute(
             "UPDATE threads SET last_activity_at = ?, initial_generated = 1, "
             "op_persona = CASE WHEN ? != '' THEN ? ELSE op_persona END WHERE id = ?",
@@ -2153,12 +2459,18 @@ class IslandService:
         for code in bundle.thread_codes:
             if code not in existing_codes:
                 raise BundleError(f"周报的 thread_codes 引用了不存在的串号：{code}")
+        if not bundle.thread_codes:
+            raise BundleError("周报至少要引用一个具体串：thread_codes 不能为空，正文请用 >>串号 或 >>串号/No.N。")
+        for code in bundle.thread_codes:
+            if not re.search(rf">>{re.escape(code)}(?:/No\.\d+)?", bundle.body):
+                raise BundleError(f"thread_codes 里的 {code} 没有在周报正文中被引用。")
         for match in re.finditer(r">>([A-Z0-9]{8})(?:/No\.\d+)?", bundle.body):
             if match.group(1) not in existing_codes:
-                raise BundleError(f"周报正文引用了不存在的串号：{match.group(1)}")
+                raise BundleError(f"周报正文引用了不存在的串号（周报正文不能引用周报）：{match.group(1)}")
+        report_code = self._allocate_report_code(conn)
         conn.execute(
             "INSERT INTO reports (id, title, body, period_start, period_end, scope_board_id, scope_name, "
-            "stats_json, created_at, job_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "stats_json, created_at, job_id, code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 new_id("rep"),
                 bundle.title.strip()[:80],
@@ -2170,6 +2482,7 @@ class IslandService:
                 json.dumps(payload.get("stats") or {}, ensure_ascii=False),
                 now_iso(),
                 job.id,
+                report_code,
             ),
         )
         self._mark_job_done(conn, job.id, usage, model, prompt_version)

@@ -396,7 +396,7 @@ def test_v1_database_migrates_without_losing_existing_data(tmp_path):
     assert service.get_thread("th_old").title == "旧串"
     assert service.list_posts("th_old")[0].body == "旧正文"
     with sqlite3.connect(path) as check:
-        assert check.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert check.execute("PRAGMA user_version").fetchone()[0] == 5
         cols = {row[1] for row in check.execute("PRAGMA table_info(threads)")}
         assert {"warm_decided", "source_json"} <= cols
         job_cols = {row[1] for row in check.execute("PRAGMA table_info(jobs)")}
