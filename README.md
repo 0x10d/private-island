@@ -59,6 +59,11 @@ python -m venv .venv
 - 迁移在一个事务里：给旧周报补唯一 `W...` 周报号；从现有非「我」的帖子按串+作者回填 `thread_cast` 的首次/最近发言时间；旧楼主临时摘要 `op_persona` 非空时回填为该岛民的串内记忆。
 - 备份仍在 `data/backups/`（本次实机升级前备份了 v4 数据库和 config），旧数据不删不改。
 
+### 6. Android 手机版同步
+
+- `android` 分支的 Capacitor 界面已接入同一套 v0.5 后端：串页底部有「直接发言」和「让岛民写」（先弹 1–30 人数输入）；每楼岛民卡片与「更多」菜单都有「接着写」；发新串、直接发言和回复的输入面板底部都有「接着写」草稿按钮。串头显示「本串岛民：…」及等待回复的标记，回复岛民后下一批由原岛民接话；手机页面也支持 `>>周报号` 跳转、显示周报号、编辑周报模板。
+- 新增/调整的本地 API：`POST /api/draft_continue`、`POST /api/threads/{id}/speaker_continue`、`POST /api/threads/{id}/summon {count}`、`GET /api/lookup`（thread 或 report）、线程载荷带 `cast`、周报 JSON 带 `code`、设置支持 `weekly_report_template`。手机专用测试新增 1 项（共 4 项），覆盖草稿续写、每楼接着写、pending 回复、人数与周报号/模板往返。
+
 ## v0.5 的已知边界
 
 - 串内记忆是**每串一份、最近一次 `memory` 摘要**（≤400 字）加该串最近帖子摘录，不是无限增长的逐人聊天记录；跨串的临时岛民不会共享记忆，常驻岛民仍有原有的档案和手填长期记忆。每次请求的上下文压力还会随整串摘录、常驻名册、周报上下文和图片增加。
@@ -176,13 +181,14 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-当前 **47 项测试全部通过**。v0.5 新增覆盖：
+当前 **51 项测试全部通过**（47 项核心/TUI + 4 项手机后端 API）。v0.5 新增覆盖：
 
 - `thread_cast` 的建立、串内 `memory` 的写入/保留、`cast` 代号只在本串可用、常驻保留与额外 resident 名额；
 - 回复岛民后 `thread_pending_replies` 强制同一位岛民用原代号回我的新楼（缺了进入修复重试）、成功后清除 pending、普通回复批次不允许全 `new`、`speaker_continue` 同身份/原楼/记忆校验、手动人数 1–30 与 payload 计数、提示词人数范围；
 - 输入框草稿续写的一次性调用、原文字保留追加、无 Key/空文本/坏 JSON 错误、不写数据库；
 - 周报 `W...` 周报号迁移/查找、模板设置与 `{scope}`/`{period}` 替换、空引用与假串号拒绝、最近周报进入其他版块岛民上下文、`>>周报号` 记录到 `report_citations`；
 - TUI 的 `a` 直接发言、`c` 让选中岛民接着写、`g` 人数弹窗、发新串/回复弹窗「接着写」按钮、`>>周报号` 跳转到对应周报、周报号显示；schema v5 与旧 v1 库迁移。
+- 手机后端：直接发言（无 `reply_to_no`）、`cast` 载荷、回复岛民后 pending 自动由同一作者接话、`speaker_continue` 同身份/原楼/记忆更新、人数 1–30 校验与 job payload、`/api/draft_continue` 的成功/空文本/坏参数、周报 `W...` 号与 `/api/lookup`、自定义模板保存和下次周报提示词、`>>周报号` 写入 `report_citations`。
 
 v0.4 新增覆盖（仍通过）：
 
@@ -206,7 +212,7 @@ src/island/
   tui/screens.py    直接发言、接着写、人数弹窗入口、串内岛民列、周报号跳转、周报页 ReportsScreen
   tui/modals.py     草稿「接着写」、周报模板设置、发新串/回复输入框
   tui/management.py 人数选择弹窗 SummonScreen
-tests/              47 项测试（test_v05.py / test_tui_v05.py 是本次新增）
+tests/              51 项测试（test_v05.py / test_tui_v05.py 是本次新增；test_mobile_api.py 本分支 4 项）
 docs/设计文档.md    设计稿 + v0.1–v0.5 追加记录
 mobile/            Capacitor Android 前端、Chaquopy 集成、手机版 README
 ```

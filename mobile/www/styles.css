@@ -108,6 +108,7 @@ a { color: var(--cyan); }
 .thread-head { border-color: #2c5068; }
 .thread-code { display: inline-flex; align-items: center; gap: 6px; color: var(--cyan); font-weight: 800; font-size: 13px; letter-spacing: 1px; background: #0b2536; border: 1px solid #28556e; border-radius: 8px; padding: 3px 8px; margin-bottom: 8px; }
 .thread-persona { margin-top: 10px; padding: 9px 11px; border-left: 3px solid #c79a3c; background: #1c1d17; border-radius: 0 8px 8px 0; color: #d9caa2; font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
+.thread-cast { margin-top: 8px; padding: 7px 10px; border-radius: 8px; background: #0d2232; color: #9bc3de; font-size: 12.5px; line-height: 1.65; overflow-wrap: anywhere; }
 .post-card { padding: 13px 14px; scroll-margin-top: 84px; }
 .post-card.target-no { border-color: var(--cyan); box-shadow: 0 0 0 1px rgba(125, 211, 252, .35), 0 0 26px rgba(125, 211, 252, .16); }
 .post-card.op { border-color: #3e4b3c; }

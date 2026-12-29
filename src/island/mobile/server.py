@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .. import __version__
+from .. import __version__, drafting
 from ..activity import sample_delay_seconds
 from ..attachments import ImageError
 from ..config import Settings
@@ -164,6 +164,7 @@ def report_json(report: Any) -> dict[str, Any]:
         "stats": stats,
         "created_at": report.created_at,
         "job_id": report.job_id,
+        "code": report.code,
     }
 
 
@@ -263,8 +264,17 @@ class MobileAPI:
             return 200, self._health()
         if resource == "lookup" and method == "GET":
             code = (query.get("code", [""])[0] or "").strip().upper()
-            thread = self.service.get_thread_by_code(code)
-            return 200, {"thread": thread_json(thread)}
+            try:
+                thread = self.service.get_thread_by_code(code)
+            except ServiceError:
+                try:
+                    report = self.service.get_report_by_code(code)
+                except ServiceError as exc:
+                    raise ApiError(404, f"找不到串号或周报号 {code}。") from exc
+                return 200, {"kind": "report", "report": report_json(report)}
+            return 200, {"kind": "thread", "thread": thread_json(thread)}
+        if resource == "draft_continue" and method == "POST":
+            return 200, self._draft_continue(body)
         if resource == "boards":
             return self._boards(method, rest, body)
         if resource == "feeds":
@@ -342,6 +352,14 @@ class MobileAPI:
                     data[key] = max(low, min(high, value))
             if "owner_bio" in body:
                 data["owner_bio"] = str(body["owner_bio"] or "").strip()[:800]
+            if "weekly_report_template" in body:
+                raw_template = body["weekly_report_template"]
+                if raw_template is not None and not isinstance(raw_template, str):
+                    raise ApiError(400, "weekly_report_template 必须是文字。")
+                template = str(raw_template or "").strip()
+                if len(template) > 6000:
+                    raise ApiError(400, "周报模板提示词最多 6000 个字。")
+                data["weekly_report_template"] = template
             api_key = body.get("api_key")
             if isinstance(api_key, str) and api_key.strip():
                 if len(api_key.strip()) > 4096:
@@ -503,7 +521,11 @@ class MobileAPI:
                 self.wake()
             return 201, {"no": no}
         if action == "summon":
-            job_id = self.service.request_manual_summon(thread_id)
+            job_id = self.service.request_manual_summon(thread_id, body.get("count"))
+            self.wake()
+            return 200, {"job_id": job_id}
+        if action == "speaker_continue":
+            job_id = self.service.request_speaker_continue(thread_id, body.get("post_no"))
             self.wake()
             return 200, {"job_id": job_id}
         if action == "retry":
@@ -536,7 +558,26 @@ class MobileAPI:
             "state": state_json(state),
             "ai_ready": self.ctx.ai_ready(),
             "auto_reply_enabled": settings.auto_reply_enabled,
+            "cast": [_asdict(member) for member in self.service.list_thread_cast(thread_id)],
         }
+
+    def _draft_continue(self, body: dict[str, Any]) -> dict[str, Any]:
+        thread_id = str(body.get("thread_id") or "").strip() or None
+        raw_reply_to = body.get("reply_to_no")
+        try:
+            reply_to_no = int(raw_reply_to) if raw_reply_to not in (None, "") else None
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "reply_to_no 必须是楼号。") from exc
+        try:
+            continuation = drafting.continue_draft(
+                self.ctx,
+                str(body.get("text") or ""),
+                thread_id=thread_id,
+                reply_to_no=reply_to_no,
+            )
+        except drafting.DraftContinuationError as exc:
+            raise ApiError(400, str(exc)) from exc
+        return {"continuation": continuation}
 
     def _ensure_on_open(self, thread_id: str) -> None:
         thread = self.service.get_thread(thread_id)

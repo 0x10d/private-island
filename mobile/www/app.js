@@ -433,9 +433,14 @@
     }
     try {
       const res = await api('/lookup?code=' + encodeURIComponent(code));
+      if (res.kind === 'report' || res.report) {
+        // A report has no floors; ignore any /No.N suffix and open the report itself.
+        go('#/reports?report=' + encodeURIComponent(res.report.id));
+        return;
+      }
       go('#/thread/' + encodeURIComponent(res.thread.id) + (no ? '?no=' + no : ''));
     } catch (err) {
-      showToast(err.message || '找不到这个串号。', 'error');
+      showToast(err.message || '找不到这个串号或周报号。', 'error');
     }
   }
 
@@ -462,8 +467,8 @@
         h('p', {}, '岛民住着的论坛，也是你的私人想法记录器。手机版把终端快捷键收进了底部按钮和每楼的操作菜单。'),
         h('div', { class: 'guide' },
           h('b', {}, '首页'), '：点版块进串。底部可新建版块、看周报、管理文风、进入「我」和设置。', h('br'),
-          h('b', {}, '串页'), '：每楼都有「回复」「更多」；「更多」里能编辑、留住岛民、删除发言。底部按钮可以叫岛民、让楼主接着写。', h('br'),
-          h('b', {}, '引用'), '：正文里高亮的 ', '>>串号/No.楼', ' 可以直接点，跳到别的串或楼层。',
+          h('b', {}, '串页'), '：底部可以「直接发言」、点「让岛民写」选 1–30 位；岛民楼层有「接着写」按钮；楼里回复了某位岛民，下一批 TA 会先回你。发帖/回复输入框里也能点「接着写」让 AI 续草稿。', h('br'),
+          h('b', {}, '引用'), '：正文里高亮的 ', '>>串号/No.楼', ' 可以直接点；', '>>周报号', ' 会跳到对应的周报。',
         ),
       ),
     );
@@ -737,12 +742,48 @@
     });
   }
 
+  function joinDraftContinuation(existing, continuation) {
+    const cont = String(continuation || '').trim();
+    if (!cont) return existing;
+    if (!existing) return cont;
+    if (/\s$/.test(existing) || /^\s/.test(cont)) return existing + cont;
+    if (/[A-Za-z0-9]$/.test(existing) && /^[A-Za-z0-9]/.test(cont)) return existing + ' ' + cont;
+    return existing + cont;
+  }
+
+  function draftContinueButton({ input, threadId = null, replyToNo = null }) {
+    const label = '接着写';
+    const btn = button(label, 'action-btn', async () => {
+      const text = input.value;
+      if (!text.trim()) throw new Error('先在输入框里写几句话，再让 AI 接着写。');
+      if (!ensureKey()) return;
+      btn.textContent = '续写中…';
+      try {
+        const payload = { text };
+        if (threadId) payload.thread_id = threadId;
+        if (replyToNo !== null && replyToNo !== undefined) payload.reply_to_no = replyToNo;
+        const res = await api('/draft_continue', { method: 'POST', body: payload });
+        const continuation = String(res.continuation || '').trim();
+        if (!continuation) throw new Error('AI 这次没有写出续写，请再试一次。');
+        input.value = joinDraftContinuation(input.value, continuation);
+        input.focus();
+        if (typeof input.setSelectionRange === 'function') {
+          const end = input.value.length;
+          input.setSelectionRange(end, end);
+        }
+      } finally {
+        if (btn.isConnected) btn.textContent = label;
+      }
+    });
+    return btn;
+  }
+
   function openNewThread(boardId) {
     const titleInput = h('input', { class: 'input', placeholder: '一句话标题，具体一点' });
     const bodyInput = h('textarea', { class: 'input', placeholder: '把此刻的想法写下来……' });
     const fileInput = h('input', { class: 'input', type: 'file', accept: 'image/*' });
     const content = h('div', {},
-      h('div', { class: 'dialog-hint' }, '发出后岛民会按节奏自动接话；之后你随时可以叫他们，或者回复某一楼。'),
+      h('div', { class: 'dialog-hint' }, '发出后岛民会按节奏自动接话；之后你随时可以让他们写，或者回复某一楼。正文写到一半，可以点「接着写」让 AI 续一小段草稿（不会替你发出）。'),
       field('标题', titleInput),
       field('正文', bodyInput),
       field('图片（可选）', fileInput, '本地图片，PNG/JPEG/GIF/WebP，最大 8MB。AI 看图需要模型支持视觉。'),
@@ -755,7 +796,8 @@
       showToast('已发出。');
       go('#/thread/' + encodeURIComponent(res.thread_id));
     });
-    content.append(h('div', { class: 'form-actions' }, send, button('取消', 'action-btn', () => closeSheet())));
+    const continueBtn = draftContinueButton({ input: bodyInput });
+    content.append(h('div', { class: 'form-actions' }, continueBtn, send, button('取消', 'action-btn', () => closeSheet())));
     openSheet('发新串', content);
   }
 
@@ -763,7 +805,7 @@
     const textarea = h('textarea', { class: 'input', placeholder: '写点什么……' });
     const fileInput = h('input', { class: 'input', type: 'file', accept: 'image/*' });
     const content = h('div', {},
-      h('div', { class: 'dialog-hint' }, replyToNo !== null ? `会挂在 No.${replyToNo} 下面。` : '会作为串里的新一楼。'),
+      h('div', { class: 'dialog-hint' }, (replyToNo !== null ? `会挂在 No.${replyToNo} 下面。` : '会作为串里的新一楼。') + '写到一半可以点「接着写」让 AI 接下去，草稿不会自动发出。'),
       field('回复正文', textarea),
       field('图片（可选）', fileInput, '本地图片，PNG/JPEG/GIF/WebP，最大 8MB。AI 看图需要模型支持视觉。'),
     );
@@ -777,8 +819,52 @@
       await loadAndRender(true);
       mainEl.scrollTop = mainEl.scrollHeight;
     });
-    content.append(h('div', { class: 'form-actions' }, send, button('取消', 'action-btn', () => closeSheet())));
-    openSheet(replyToNo !== null ? `回复 No.${replyToNo}` : '写一条回复', content);
+    const continueBtn = draftContinueButton({ input: textarea, threadId: thread.id, replyToNo });
+    content.append(h('div', { class: 'form-actions' }, continueBtn, send, button('取消', 'action-btn', () => closeSheet())));
+    openSheet(replyToNo !== null ? `回复 No.${replyToNo}` : '直接发言', content);
+  }
+
+  async function requestSpeakerContinue(post, thread) {
+    if (!ensureKey()) return;
+    await api('/threads/' + encodeURIComponent(thread.id) + '/speaker_continue', {
+      method: 'POST',
+      body: { post_no: post.no },
+    });
+    closeSheet();
+    showToast(`${post.author_code} 正在接着写 No.${post.no}…`);
+    await loadAndRender(true);
+  }
+
+  function openSummonSheet(thread, pendingCount = 0) {
+    const input = h('input', {
+      class: 'input', id: 'summon-count', type: 'number', inputmode: 'numeric',
+      min: '1', max: '30', step: '1', value: '3',
+    });
+    const pendingHint = pendingCount
+      ? `有 ${pendingCount} 位岛民正等着回你，他们一定会出现在下一批里。`
+      : '本串记住的岛民会被优先叫回来，也可以加入新的岛民。';
+    const content = h('div', {},
+      h('div', { class: 'dialog-hint' }, '这次想摇多少位岛民来写？每位会写一条新的回复，默认 3 位，最多 30 位。人数越多越慢，也越费额度。'),
+      field('岛民数量（1–30）', input, pendingHint),
+    );
+    const confirm = actionButton('让岛民写', 'primary', async () => {
+      const count = Number(input.value);
+      if (!Number.isInteger(count) || count < 1 || count > 30) {
+        throw new Error('人数需要是 1–30 的整数。');
+      }
+      await api('/threads/' + encodeURIComponent(thread.id) + '/summon', {
+        method: 'POST', body: { count },
+      });
+      closeSheet();
+      showToast(`已请来 ${count} 位岛民来写。`);
+      await loadAndRender(true);
+    });
+    content.append(h('div', { class: 'form-actions' },
+      confirm,
+      actionButton('取消', '', () => closeSheet()),
+    ));
+    openSheet('让岛民写', content);
+    setTimeout(() => { try { input.focus(); input.select(); } catch (err) { /* ignore */ } }, 60);
   }
 
   // ---------------------------------------------------------------- thread
@@ -792,6 +878,13 @@
       back: '#/board/' + encodeURIComponent(thread.board_id),
     });
     const frag = document.createDocumentFragment();
+    const cast = data.cast || [];
+    const castText = cast.map((member) => {
+      let label = member.code;
+      if (member.is_op) label += '（楼主）';
+      if (member.pending) label += `（待回 No.${member.pending_target_no}）`;
+      return label;
+    }).join('、');
     const head = h('section', { class: 'card thread-head' },
       h('div', { class: 'thread-code' }, `串号 ${thread.code}`),
       h('div', { class: 'title' }, thread.title,
@@ -806,6 +899,7 @@
       thread.op_persona && thread.op_persona.trim()
         ? h('div', { class: 'thread-persona' }, `楼主 ${thread.author_kind === 'owner' ? '我' : thread.author_code} 的临时身份：${thread.op_persona}`)
         : null,
+      castText ? h('div', { class: 'thread-cast' }, `本串岛民：${castText}`) : null,
     );
     frag.append(head);
     const status = threadStatusNode(data);
@@ -821,7 +915,7 @@
           ),
         );
       } else {
-        frag.append(emptyState('还没有回复。点底部「叫岛民」叫几个来。'));
+        frag.append(emptyState('还没有回复。点底部「让岛民写」叫几个来。'));
       }
     } else {
       posts.forEach((post) => frag.append(renderPostCard(post, thread)));
@@ -829,11 +923,10 @@
     setMain(frag);
     const canOpWrite = !thread.is_stub && thread.author_kind !== 'owner';
     renderActions([
-      actionButton('叫岛民', 'primary', async () => {
+      actionButton('直接发言', '', () => openReplyCompose(thread, null), thread.is_stub),
+      actionButton('让岛民写', 'primary', () => {
         if (!ensureKey()) return;
-        await api('/threads/' + encodeURIComponent(thread.id) + '/summon', { method: 'POST', body: {} });
-        showToast('已呼唤岛民。');
-        await loadAndRender(true);
+        openSummonSheet(thread, cast.filter((member) => member.pending).length);
       }, thread.is_stub),
       actionButton('楼主开始写', 'gold', async () => {
         if (!ensureKey()) return;
@@ -862,7 +955,7 @@
     } else if (state.running || state.due) {
       text = '岛民正在写…' + (state.waiting ? `（后面还有 ${state.waiting} 批）` : '');
     } else if (state.waiting) {
-      text = `岛民大概会在 ${formatTime(state.next_due_at)} 左右来回复（也可以点底部「叫岛民」）。`;
+      text = `岛民大概会在 ${formatTime(state.next_due_at)} 左右来回复（也可以点底部「让岛民写」）。`;
     } else if (state.failed) {
       text = '上次生成失败：' + clip(state.failed.error || '未知错误', 180);
       cls = 'error';
@@ -872,7 +965,7 @@
         await loadAndRender(true);
       });
     } else if (!thread.is_stub && !thread.initial_generated && !settingsAuto) {
-      text = '自动回复已关闭。点底部「叫岛民」可以立刻召唤。';
+      text = '自动回复已关闭。点底部「让岛民写」可以立刻召唤。';
       cls = 'warn';
     } else if (thread.is_stub) {
       text = '这是一张草稿，岛民会把它写成正文和回复…';
@@ -913,6 +1006,9 @@
       card.append(h('div', { class: 'image-caption' }, `${image.filename} · ${formatSize(image.size)}`));
     }
     const actions = h('div', { class: 'post-actions' });
+    if (post.author_kind !== 'owner') {
+      actions.append(button('接着写', 'mini-btn gold', () => requestSpeakerContinue(post, thread)));
+    }
     actions.append(
       button('回复', 'mini-btn primary', () => {
         closeSheet();
@@ -958,6 +1054,9 @@
 
   function openPostMenu(post, thread) {
     const actions = [];
+    if (post.author_kind !== 'owner') {
+      actions.push(actionButton('让 TA 接着写', 'gold', () => requestSpeakerContinue(post, thread)));
+    }
     actions.push(actionButton('编辑这条发言…', '', () => openEditPost(post, thread)));
     if (post.author_kind !== 'owner') {
       actions.push(actionButton('查看这位岛民', '', () => { closeSheet(); openIdentity(post.author_id); }));
@@ -1121,8 +1220,9 @@
     if (!reports.length) {
       frag.append(emptyState('还没有周报。按底部按钮生成第一份。'));
     } else {
+      const wantedReport = appState.route && appState.route.params ? appState.route.params.get('report') : null;
       if (!appState.selectedReportId || !reports.some((r) => r.id === appState.selectedReportId)) {
-        appState.selectedReportId = reports[0].id;
+        appState.selectedReportId = (reports.find((r) => r.id === wantedReport) || reports[0]).id;
       }
       const selected = reports.find((r) => r.id === appState.selectedReportId) || reports[0];
       frag.append(h('div', { class: 'section-title' }, '已保存的周报'));
@@ -1138,14 +1238,14 @@
             },
           },
           h('div', { class: 'report-item-title' }, report.title),
-          h('div', { class: 'meta' }, `${report.scope_name} · ${formatDay(report.period_start)} ~ ${formatDay(report.period_end)} · ${formatTime(report.created_at)}`),
+          h('div', { class: 'meta' }, `周报号 ${report.code} · ${report.scope_name} · ${formatDay(report.period_start)} ~ ${formatDay(report.period_end)} · ${formatTime(report.created_at)}`),
           ),
         );
       }
       const stats = selected.stats || {};
       const article = h('article', { class: 'card report-article' },
         h('h2', {}, selected.title),
-        h('div', { class: 'meta' }, `${selected.scope_name} · ${formatDay(selected.period_start)} ~ ${formatDay(selected.period_end)} · 生成于 ${formatTime(selected.created_at)}`),
+        h('div', { class: 'meta' }, `周报号 ${selected.code} · ${selected.scope_name} · ${formatDay(selected.period_start)} ~ ${formatDay(selected.period_end)} · 生成于 ${formatTime(selected.created_at)}`),
       );
       const statRow = h('div', { class: 'stats-row' });
       if (stats.posts !== undefined) statRow.append(h('span', { class: 'stat-pill' }, `${stats.posts} 条发言`));
@@ -1311,7 +1411,9 @@
     const intervalInput = h('input', { class: 'input', id: 'stub_fill_interval_minutes', type: 'number', inputmode: 'numeric', min: '1', max: '1440', step: '1', value: String(s.stub_fill_interval_minutes ?? 120) });
     const probInput = h('input', { class: 'input', id: 'warm_stub_probability', type: 'number', inputmode: 'decimal', min: '0', max: '1', step: '0.05', value: String(s.warm_stub_probability ?? 0.25) });
     const rssInput = h('input', { class: 'input', id: 'rss_poll_minutes', type: 'number', inputmode: 'numeric', min: '5', max: '1440', step: '1', value: String(s.rss_poll_minutes ?? 30) });
-    const autoReply = checkboxRow('set-auto-reply', '自动回复', '关闭后仍可手动「叫岛民」。');
+    const templateInput = h('textarea', { class: 'input', id: 'weekly_report_template', placeholder: '留空使用内置周报模板；可用 {scope}、{period}…' });
+    templateInput.value = s.weekly_report_template || '';
+    const autoReply = checkboxRow('set-auto-reply', '自动回复', '关闭后仍可手动「让岛民写」。');
     const autoStub = checkboxRow('set-auto-stub', '自动补草稿', '让版块里一直有可点开的草稿串。');
     const warmStub = checkboxRow('set-warm-stub', '随机预热草稿', '按概率把草稿提前写成正文。');
     autoReply.input.checked = Boolean(s.auto_reply_enabled);
@@ -1338,6 +1440,10 @@
       field('RSS 轮询间隔（分钟）', rssInput),
     ));
     frag.append(h('section', { class: 'card' },
+      h('div', { class: 'eyebrow' }, '周报模板'),
+      field('周报模板提示词', templateInput, '留空使用内置模板；{scope} 会替换成范围，{period} 替换成日期窗。最多 6000 字。每份周报会获得一个 W 开头的周报号，之后各版块的岛民都能读到并用 >>周报号 引用。'),
+    ));
+    frag.append(h('section', { class: 'card' },
       h('div', { class: 'eyebrow' }, '我'),
       field('我的简介', bioInput),
     ));
@@ -1355,6 +1461,7 @@
         warm_stub_enabled: warmStub.input.checked,
         warm_stub_probability: Number(probInput.value),
         rss_poll_minutes: Number(rssInput.value),
+        weekly_report_template: templateInput.value.trim(),
       };
       if (keyInput.value.trim()) payload.api_key = keyInput.value.trim();
       for (const [k, v] of Object.entries(payload)) {
