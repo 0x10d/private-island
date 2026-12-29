@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "private-island"
-version = "0.5.0"
+version = "0.5.1"
 description = "私人群岛：一个只属于你的 AI 岛民 TUI 论坛"
 readme = "README.md"
 requires-python = ">=3.11"

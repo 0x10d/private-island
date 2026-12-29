@@ -1,6 +1,6 @@
 {
   "name": "private-island-mobile",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "私人群岛 Capacitor Android 前端",
   "scripts": {
