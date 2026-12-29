@@ -12,6 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
+from ..contract import MAX_REPLY_ITEMS
 from ..models import Board, PostView, StylePreset, ThreadSummary
 
 if TYPE_CHECKING:
@@ -105,6 +106,71 @@ class ActionMenuScreen(ModalScreen[str | None]):
     @on(OptionList.OptionSelected, "#action-list")
     def _chosen(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(event.option.id)
+
+
+class SummonScreen(ModalScreen[int | None]):
+    """Choose how many islanders '让岛民写' should bring in."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "取消", show=False),
+        Binding("enter", "submit", "让岛民写", show=False),
+    ]
+
+    def __init__(self, default_count: int = 3, pending_count: int = 0):
+        super().__init__()
+        self._default_count = default_count
+        self._pending_count = pending_count
+
+    def compose(self) -> ComposeResult:
+        pending_hint = (
+            f"有 {self._pending_count} 位岛民正等着回你，他们会在下一批里被强制包含。"
+            if self._pending_count
+            else ""
+        )
+        with Vertical(classes="dialog dialog-confirm"):
+            yield Static("让岛民写", classes="dialog-title")
+            yield Static(
+                f"这次想摇多少位岛民？每位会写一条新的回复，最多 {MAX_REPLY_ITEMS} 位。"
+                "本串记住的岛民会优先被叫回来，也可以加入新岛民。"
+                + pending_hint,
+                classes="confirm-message",
+            )
+            yield Label(f"数量（1–{MAX_REPLY_ITEMS}）")
+            yield Input(value=str(self._default_count), id="summon-count")
+            yield Static("", id="summon-error", classes="form-error")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("取消", id="cancel")
+                yield Button("让岛民写", variant="primary", id="confirm")
+
+    def on_mount(self) -> None:
+        self.query_one("#summon-count", Input).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_submit(self) -> None:
+        raw = self.query_one("#summon-count", Input).value.strip()
+        try:
+            count = int(raw)
+        except ValueError:
+            self.query_one("#summon-error", Static).update(Text(f"请输入 1–{MAX_REPLY_ITEMS} 的整数。", style="#ff7b72"))
+            return
+        if not 1 <= count <= MAX_REPLY_ITEMS:
+            self.query_one("#summon-error", Static).update(Text(f"数量需要在 1–{MAX_REPLY_ITEMS} 之间。", style="#ff7b72"))
+            return
+        self.dismiss(count)
+
+    @on(Input.Submitted, "#summon-count")
+    def _submitted(self) -> None:
+        self.action_submit()
+
+    @on(Button.Pressed, "#confirm")
+    def _confirm(self) -> None:
+        self.action_submit()
+
+    @on(Button.Pressed, "#cancel")
+    def _cancel(self) -> None:
+        self.action_cancel()
 
 
 class EditPostScreen(ModalScreen[bool]):

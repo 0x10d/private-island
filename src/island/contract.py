@@ -30,7 +30,15 @@ class ResidentSpeaker(ContractModel):
     code: str = Field(min_length=1, max_length=32)
 
 
-Speaker = Annotated[NewSpeaker | ResidentSpeaker, Field(discriminator="type")]
+class CastSpeaker(ContractModel):
+    """An ephemeral islander already remembered in this particular thread."""
+
+    type: Literal["cast"]
+    code: str = Field(min_length=1, max_length=32)
+
+
+Speaker = Annotated[NewSpeaker | ResidentSpeaker | CastSpeaker, Field(discriminator="type")]
+MAX_REPLY_ITEMS = 30
 
 
 class ReplyItem(ContractModel):
@@ -41,6 +49,8 @@ class ReplyItem(ContractModel):
     body: str = Field(min_length=1, max_length=4000)
     stance: Stance | None = None
     reason: str | None = Field(default=None, max_length=500)
+    # Optional short in-thread memory update for a remembered islander.
+    memory: str = Field(default="", max_length=400)
 
     @field_validator("body")
     @classmethod
@@ -79,7 +89,7 @@ class RepliesBundle(ContractModel):
     schema_version: Literal["island.content/v1"] = Field(alias="schema")
     kind: Literal["replies"]
     thread: str = Field(min_length=1, max_length=64)
-    items: list[ReplyItem] = Field(min_length=1, max_length=8)
+    items: list[ReplyItem] = Field(min_length=1, max_length=MAX_REPLY_ITEMS)
 
     @model_validator(mode="after")
     def _check_refs(self) -> "RepliesBundle":

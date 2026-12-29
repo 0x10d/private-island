@@ -16,6 +16,7 @@ from island.tui.modals import (
     ReplyScreen,
     SetupScreen,
 )
+from island.tui.management import SummonScreen
 from island.tui.screens import BoardScreen, BoardsScreen, PersonScreen, ThreadScreen
 
 
@@ -132,6 +133,9 @@ async def test_post_thread_summon_and_reply_through_the_tui(tmp_path):
 
         # Manual summon adds another batch.
         await pilot.press("g")
+        await wait_for(pilot, lambda: isinstance(app.screen, SummonScreen))
+        app.screen.query_one("#summon-count", Input).value = "3"
+        await pilot.click("#confirm")
         await wait_for(
             pilot,
             lambda: len(ctx.service.list_posts(thread_id)) == 5

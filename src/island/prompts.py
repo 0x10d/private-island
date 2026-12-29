@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .contract import STANCES
+from .config import SettingsStore
+from .contract import MAX_REPLY_ITEMS, STANCES
 from .models import Board, Identity, Job, PostView, ThreadSummary
 
 
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 
 SYSTEM_PROMPT = """你是「私人群岛」里的 AI 岛民。私人群岛是用户一个人的论坛，岛民都以随机字母代号匿名出现。
 
@@ -21,6 +22,16 @@ SYSTEM_PROMPT = """你是「私人群岛」里的 AI 岛民。私人群岛是用
 - 正文里不要写字段名或格式说明。JSON 字段只是给程序看的。
 
 你只能输出一个合法的 JSON 对象。不要 markdown 代码围栏，不要在 JSON 前后写任何解释。"""
+
+
+DEFAULT_WEEKLY_REPORT_TEMPLATE = """本期范围：{scope}；时间窗：{period}。
+- 用中文，标题具体、克制，不要夸张营销号口吻；正文约 500–1000 字。
+- 把零散讨论按主题归纳成 3–6 个看点：值得记住的观点、问题、经验、分歧或有趣的细节。不要按时间逐条流水账，也不要逐串复述。
+- 每个看点都要尽量落到具体串或楼层：正文里用 >>串号（指向一楼）或 >>串号/No.N（指向某楼，推荐）。至少引用 2 个不同的串或楼层（本期只有一个活跃串时，至少引用该串一次）。
+- thread_codes 必须列出正文中实际引用的所有 8 位串号（去重），且至少有一个；每个列出的串号都必须在正文里出现。只能引用本期精选摘录里出现过的串号，不要编造串号、标题或没发生过的发言。
+- 每期的周报会被存档成一个「周报号」（由程序分配），以后各版块的岛民都能读到并在发言中引用。正文里不要编造周报号。
+- 结尾可以有一句简短的编者观察，但不要喊口号、不要写成工作总结的套话。
+- 这是给「我」看的私人周报：可以直接、有一点个性，像岛内观察，不必面面俱到。"""
 
 
 def _clip(text: str, limit: int) -> str:
@@ -154,6 +165,55 @@ def _with_images(messages: list[dict[str, Any]], service, attachments: list[Any]
     return messages
 
 
+def _cast_text(cast: list[Any]) -> str:
+    members = [member for member in cast if member.kind == "ephemeral"]
+    if not members:
+        return "（本串还没有记住的临时岛民）"
+    lines: list[str] = []
+    for member in members[:24]:
+        parts = [f"- {member.code}（as 用 {{\"type\":\"cast\",\"code\":\"{member.code}\"}}）"]
+        if member.is_op:
+            parts.append("本串楼主")
+        parts.append(f"已在本串发言 {member.post_count} 次")
+        if member.memory:
+            parts.append(f"本串记忆：{_clip(member.memory, 260)}")
+        if member.pending:
+            parts.append(f"【必须在下一批回应我在 No.{member.pending_target_no} 的回复】")
+        lines.append(" ｜ ".join(parts))
+    return "\n".join(lines)
+
+
+def _pending_text(pending: list[Any]) -> str:
+    if not pending:
+        return "（没有硬性指定的岛民）"
+    lines = ["【必须在本批回复「我」的岛民 —— 硬性要求，不能漏】"]
+    for member in pending:
+        if member.kind == "resident":
+            as_hint = '{"type":"resident","code":"%s"}' % member.code
+        else:
+            as_hint = '{"type":"cast","code":"%s"}' % member.code
+        memory = f"；本串记忆：{_clip(member.memory, 180)}" if member.memory else ""
+        lines.append(
+            f"- {member.code}{memory}：必须有一条由 TA 发的回复，as={as_hint}，"
+            f"reply_to=\"no:{member.pending_target_no}\"（回到我在 No.{member.pending_target_no} 的那一楼）。"
+            "不能换成 new 或别的代号；保持同一个人的立场、记忆和语气。"
+        )
+    return "\n".join(lines)
+
+
+def _reports_text(reports: list[Any]) -> str:
+    usable = [report for report in reports if getattr(report, "code", "")]
+    if not usable:
+        return "（还没有已存档的周报；本批不要引用周报号）"
+    lines: list[str] = []
+    for report in usable[:4]:
+        lines.append(
+            f"【周报号 {report.code}｜{report.title}｜{report.scope_name}｜"
+            f"{report.period_start[:10]} ~ {report.period_end[:10]}】\n{_clip(report.body, 1100)}"
+        )
+    return "\n\n".join(lines)
+
+
 def _replies_contract(thread_id: str) -> str:
     example = {
         "schema": "island.content/v1",
@@ -168,6 +228,7 @@ def _replies_contract(thread_id: str) -> str:
                 "body": "（回复正文）",
                 "stance": "追问",
                 "reason": "（这条回复为什么值得说，给程序看的简短理由）",
+                "memory": "（可选：这个岛民在本串的身份、立场或口吻记忆，一句就够）",
             }
         ],
     }
@@ -177,11 +238,12 @@ def _replies_contract(thread_id: str) -> str:
 字段规则：
 - thread 必须是 "{thread_id}"。
 - items 里每条都要有 ref、as、body；stance 和 reason 可选但尽量写。
-- as 只能是 {{"type": "new"}}（新的临时岛民）或 {{"type": "resident", "code": "名册中的代号"}}。每批最多 1 位常驻岛民；没有合适的就全部用 new。
+- as 只能是 {{"type": "new"}}（新的临时岛民）、{{"type": "cast", "code": "本串已记住的临时岛民代号"}}（只能用【本串岛民】里列出的 cast 代号）或 {{"type": "resident", "code": "常驻名册中的代号"}}。每批最多 1 位常驻岛民，再额外允许【必须回应】里指定的常驻岛民；有硬性要求时不能漏，也不能用 new 顶替。回复「我」或延续同一话题时，优先让本串记住的岛民接话，不要全部用 new。
 - reply_to 可选；quotes 可选。它们可以填 "op"（本串一楼）、本批某个 ref（例如 "r1"），或已有楼号 "no:3"。不要编造不存在的楼号。
+- memory 可选（300 字以内）：给 cast/resident（或首次出现的新岛民）写一句 TA 在本串的身份、立场、口吻或记忆摘要；下次同一位岛民接话时会看到它。不要写剧情总结或空话。
 - ref 只是本批临时名字，只能用英文字母、数字、下划线，以字母开头；不要重复，也不要用 "op"。
 - stance 可选值：{"、".join(STANCES)}。这是语气提示，不要直接写进正文。
-- body 里可以用 >>No.3 或 quotes 引用本串楼层；可以用 >>串号 或 >>串号/No.3 引用【可以引用的其他串】中的串。跨串只能使用那份列表里真实存在的串号，不要编造；不相关就不要硬引用。
+- body 里可以用 >>No.3 或 quotes 引用本串楼层；可以用 >>串号 或 >>串号/No.3 引用【可以引用的其他串】中的串；引用周报用 >>周报号（W 开头，只能用【可引用的周报】列表里的周报号）。跨串和周报都只能用列表里真实存在的编号，不要编造；不相关就不要硬引用。
 - body 是最终显示在论坛里的正文，纯文本段落，不要包含 JSON 或字段名。"""
 
 
@@ -193,13 +255,13 @@ _REPLY_TASKS: dict[str, tuple[str, str, str]] = {
     ),
     "after_my_reply": (
         "after_my_reply",
-        "「我」刚刚在最后发了一条回复。请写 {lo}–{hi} 条自然接话：可以回应「我」的最新发言，也可以接楼里其他人的话。如果前面有人被回应了，可以顺势追问。",
-        "重点接住最后一条「我」的发言，但不必每条都回复它。",
+        "「我」刚刚在最后发了一条回复。请写 {lo}–{hi} 条自然接话：如果【必须回应的岛民】非空，TA 必须在下一批用原代号回复「我」；其他位置可以接楼里其他人的话，也可以带新声音。",
+        "我必须先看到被我回复的岛民用原代号、原人设来接话。本串已有 cast/resident 时，不要整批全是 new；优先让他们接着聊。",
     ),
     "manual_summon": (
         "manual",
-        "「我」按下了「再叫几个岛民」。请再写 {lo}–{hi} 条新回复，延续讨论但要有新角度或新信息，不要复读、换种说法重复已有回复。",
-        "可以有人回复楼里较早的楼层；不要重复已经说过的观点。",
+        "「我」按下了「让岛民写」，这次希望摇来 {lo}–{hi} 位岛民。请写这么多条新回复，延续讨论但要有新角度或新信息，不要复读、换种说法重复已有回复。",
+        "优先叫回本串记住的岛民（cast/resident），也可以引入新声音让队伍变大；【必须回应的岛民】一个都不能漏。可以回复楼里较早的楼层。",
     ),
 }
 
@@ -215,8 +277,23 @@ def _replies_messages(
     candidates: list[ThreadSummary],
 ) -> list[dict[str, str]]:
     kind_label, task_template, extra = _REPLY_TASKS[job.kind]
+    try:
+        payload = json.loads(job.payload_json or "{}")
+    except ValueError:
+        payload = {}
     count = 3 if kind_label in ("initial", "manual") else 2
-    lo, hi = max(1, count - 1), count + 1
+    if "count" in payload:
+        try:
+            count = max(1, min(MAX_REPLY_ITEMS, int(payload["count"])))
+        except (TypeError, ValueError):
+            pass
+    cast = service.list_thread_cast(thread.id)
+    pending = [member for member in cast if member.pending]
+    if pending:
+        count = max(count, len(pending) + 1)
+    count = max(1, min(MAX_REPLY_ITEMS, count))
+    lo, hi = max(1, count - 1), min(MAX_REPLY_ITEMS, count + 1)
+    reports = service.list_reports(None, 4)
     task = task_template.format(lo=lo, hi=hi)
     user = f"""{_board_header(board)}
 
@@ -225,8 +302,17 @@ def _replies_messages(
 【整串内容】
 {_posts_text(posts)}
 
+【本串岛民（已经记住的临时岛民，可以让他们回来接话；as 用 cast）】
+{_cast_text(cast)}
+
+【必须回应的岛民（硬性要求）】
+{_pending_text(pending)}
+
 【常驻岛民名册】
 {_roster_text(residents)}
+
+【可引用的周报（只能使用这些周报号）】
+{_reports_text(reports)}
 
 【可以引用的其他串（只能使用这些串号）】
 {_candidates_text(candidates)}
@@ -267,6 +353,7 @@ def _thread_open_messages(
                 "body": "（回复正文）",
                 "stance": "补充",
                 "reason": "（为什么值得说）",
+                "memory": "（可选：这个岛民在本串的身份、立场或口吻记忆）",
             }
         ],
     }
@@ -278,6 +365,9 @@ def _thread_open_messages(
 
 【常驻岛民名册】
 {_roster_text(residents)}
+
+【可引用的周报（只能使用这些周报号）】
+{_reports_text(service.list_reports(None, 4))}
 
 【可以引用的其他串（只能使用这些串号）】
 {_candidates_text(candidates)}
@@ -295,7 +385,8 @@ def _thread_open_messages(
 - thread 必须是 "{thread.id}"。 as 只能是 new 或名册中的常驻代号。
 - replies 里每条都要有 ref、as、body；ref 只能用英文字母、数字、下划线，以字母开头，不要重复，也不要用 "op"。
 - reply_to / quotes 可选，可填 "op"、本批某个 ref，或已有楼号；ref 之间可互相回复。stance 可选值：{"、".join(STANCES)}。
-- body 里可以用 >>No.3 引用本串楼层；也可以用 >>串号 或 >>串号/No.3 引用上面列表里的其他串。跨串只能使用真实存在、且在列表中出现的串号，不要编造。
+- reply 的 as 在开帖阶段只能用 new 或名册中的 resident（本串还没有记住的 cast）。memory 可选（≤300 字），写一句该岛民在本串的身份、口吻或立场摘要。
+- body 里可以用 >>No.3 引用本串楼层；用 >>串号 或 >>串号/No.3 引用上面列表里的其他串；用 >>周报号（W 开头）引用【可引用的周报】。跨串和周报只能使用列表里真实存在的编号，不要编造。
 - body 是最终显示在论坛里的正文，不要包含字段名或 JSON。"""
     return [
         {"role": "system", "content": _board_system(board) + _style_block(service, thread)},
@@ -412,6 +503,9 @@ def _op_continue_messages(
 【楼主的临时身份摘要】
 {persona}
 
+【可引用的周报（只能使用这些周报号）】
+{_reports_text(service.list_reports(None, 4))}
+
 【可以引用的其他串（只能使用这些串号）】
 {_candidates_text(candidates)}
 
@@ -420,7 +514,7 @@ def _op_continue_messages(
 - 可以继续正文、更新进展、补充细节，或回应楼里的问题；要让内容真的往前走，不要只换个说法重复上一段。
 - 保持同一个人的记忆与前后逻辑；如果之前的设定和现在冲突，优先保持连贯。
 - 不要写“作为楼主”“续写如下”“以下是”等元话；不要写标题或 JSON 外的说明。
-- 用当前文风要求，直接写会显示在论坛里的正文。若想引用楼层，同串用 >>No.3；其他串用 >>串号 或 >>串号/No.3（只能用上面列表里的串号）。
+- 用当前文风要求，直接写会显示在论坛里的正文。若想引用楼层，同串用 >>No.3；其他串用 >>串号 或 >>串号/No.3；周报用 >>周报号（W 开头，只能用上面列表里的周报号）。
 - 正文通常 100–400 字；如果原帖很短或只是接一句，可以更短。不要为了长而灌水。
 
 【输出 JSON】只输出一个对象：
@@ -430,6 +524,88 @@ def _op_continue_messages(
 - schema 是 "island.content/v1"，kind 是 "op_continue"，thread 必须是 "{thread.id}"。
 - body 是楼主续写的新发言正文（程序会保留原代号，不会新建一个岛民）。
 - persona 用 1–2 句更新/确认楼主的临时身份摘要：口吻、立场、关注点、已写内容的关键设定，供以后续写和“留住”后参考。"""
+    messages = [
+        {"role": "system", "content": _board_system(board) + _style_block(service, thread)},
+        {"role": "user", "content": user},
+    ]
+    return _with_images(messages, service, [image for post in posts for image in post.images])
+
+
+def _speaker_continue_messages(
+    *,
+    service,
+    job: Job,
+    thread: ThreadSummary,
+    board: Board,
+    posts: list[PostView],
+    candidates: list[ThreadSummary],
+    identity_id: str,
+    from_no: int,
+) -> list[dict[str, Any]]:
+    """A specific remembered islander continues a particular post they wrote."""
+    identity = service.get_identity(identity_id)
+    cast = service.list_thread_cast(thread.id)
+    member = next((item for item in cast if item.identity_id == identity_id), None)
+    own_posts = [post for post in posts if post.author_id == identity_id]
+    anchor = next((post for post in posts if post.no == from_no), None)
+    if identity.kind == "resident":
+        as_value = {"type": "resident", "code": identity.code}
+        kind_label = "常驻岛民"
+    else:
+        as_value = {"type": "cast", "code": identity.code}
+        kind_label = "本串记住的临时岛民"
+    memory = member.memory if member is not None else ""
+    example = {
+        "schema": "island.content/v1",
+        "kind": "replies",
+        "thread": thread.id,
+        "items": [
+            {
+                "ref": "r1",
+                "as": as_value,
+                "reply_to": f"no:{from_no}",
+                "quotes": [],
+                "body": "（接着刚才那条发言继续写）",
+                "stance": "补充",
+                "reason": "（为什么接着写这段）",
+                "memory": "（可选：更新你在这个串里的身份/立场/口吻记忆）",
+            }
+        ],
+    }
+    anchor_text = f"No.{anchor.no}：{_clip(anchor.body, 500)}" if anchor is not None else f"No.{from_no}"
+    user = f"""{_board_header(board)}
+
+【串标题】{thread.title}
+【串号】{thread.code}
+【你是谁】你是 {identity.code}，{kind_label}。这不是新岛民，是你自己在接着写自己刚才的发言。
+【你在这个串的已有记忆】{memory or "（暂无摘要；以你以前在本串的发言为准）"}
+【你在这个串已经说过的内容】
+{_posts_text(own_posts, max_posts=16, body_limit=800)}
+
+【你要接着写的那一楼】
+{anchor_text}
+
+【目前整串内容】
+{_posts_text(posts)}
+
+【可引用的周报（只能使用这些周报号）】
+{_reports_text(service.list_reports(None, 4))}
+
+【可以引用的其他串（只能使用这些串号）】
+{_candidates_text(candidates)}
+
+【本次任务】
+请以 {identity.code} 的身份，接着你在 No.{from_no} 的发言继续写一条新回复。
+- 延伸、补充或展开刚才没说完的点，保持同一个人的记忆、立场、口吻和用词习惯；不要装作第一次来，不要换名字。
+- 直接接着你上一条的思路，不要重新介绍自己，不要重复已说过的话，也不要写“接着写如下”之类的元话。
+- 只写 1 条；as 必须是 {json.dumps(as_value, ensure_ascii=False)}，reply_to 必须是 "no:{from_no}"。不能用 new。
+- 正文通常 60–260 字，按需可更短。可以引用串内楼层 >>No.N、其他串 >>串号 或周报 >>周报号（W 开头，只能用上面列出的）。
+- 可以给 memory 一句简短更新（≤300 字）：你在本串的身份、立场、口吻与已经说过的东西，供以后接着聊。
+
+【输出 JSON】只输出一个对象：
+{json.dumps(example, ensure_ascii=False, indent=2)}
+
+{_replies_contract(thread.id)}"""
     messages = [
         {"role": "system", "content": _board_system(board) + _style_block(service, thread)},
         {"role": "user", "content": user},
@@ -453,6 +629,11 @@ def _weekly_report_messages(service, job: Job) -> list[dict[str, Any]]:
     else:
         scope = "全岛"
     digest = service.weekly_digest(period_start, period_end, board_id=board_id)
+    configured_template = SettingsStore(service.db.path.parent).load().weekly_report_template.strip()
+    template = configured_template or DEFAULT_WEEKLY_REPORT_TEMPLATE
+    template = template.replace("{scope}", scope).replace(
+        "{period}", f"{str(period_start)[:10]} ~ {str(period_end)[:10]}"
+    )
     example = {
         "schema": "island.content/v1",
         "kind": "weekly_report",
@@ -462,6 +643,7 @@ def _weekly_report_messages(service, job: Job) -> list[dict[str, Any]]:
     }
     user = f"""【本次任务】你来编写一期私人群岛的手动周报，范围：{scope}，时间窗：{period_start} ～ {period_end}。
 这是「我」主动要求生成的一份回顾，不是论坛回复，也不是自动定时推送。请把本期内容压缩成一份可留存的摘要。
+这份周报会被存档，并获得一个由程序分配的「周报号」（W 开头）；以后各版块的岛民都能读到它，并在发言中用 >>周报号 引用它。
 
 【本期统计】
 {digest['stats']}
@@ -469,18 +651,12 @@ def _weekly_report_messages(service, job: Job) -> list[dict[str, Any]]:
 【本期精选串摘录（已压缩；只可使用列出的串号做引用）】
 {digest['text']}
 
-写作要求：
-- 用中文，标题具体、克制，不要夸张营销号口吻；正文约 400–900 字。
-- 把零散讨论按主题归纳成 3–6 个看点：值得记住的观点、问题、经验、分歧或有趣细节。不要按时间逐条流水账，不要复述所有串。
-- 引用具体串时，在正文里写 >>串号（指向一楼）或 >>串号/No.N（指向某楼，推荐）。这些引用之后会在界面上变成可点击的高亮链接。
-- 只能引用上面摘录里出现过的串号；不要编造串号、标题或没发生过的发言。没有合适内容宁可少写。
-- thread_codes 列表填 body 中实际引用的串号（去重）；不要放没引用的。
-- 结尾可以有一句简短的编者观察，但不要喊口号、不要写成工作总结的套话。
-- 这是给「我」看的私人周报：可以直接、有一点个性，像岛内观察，不必面面俱到。
+【周报写作模板（请严格遵循；由用户配置或内置默认模板提供）】
+{template}
 
 【输出 JSON】只输出一个对象：
 {json.dumps(example, ensure_ascii=False, indent=2)}
-字段规则：schema 是 "island.content/v1"，kind 是 "weekly_report"，title 是短标题，body 是周报正文，thread_codes 是实际引用的 8 位串号列表。"""
+字段规则：schema 是 "island.content/v1"，kind 是 "weekly_report"，title 是短标题，body 是周报正文，thread_codes 是实际引用的 8 位串号列表（不能为空，且每个串号都要在正文里出现；正文只能引用本期摘录里出现过的串号）。"""
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user},
@@ -519,6 +695,23 @@ def build_messages(service, job: Job) -> list[dict[str, str]]:
             board=board,
             posts=service.list_posts(thread.id),
             candidates=candidates,
+        )
+    if job.kind == "speaker_continue":
+        try:
+            payload = json.loads(job.payload_json or "{}")
+            identity_id = str(payload["identity_id"])
+            from_no = int(payload["from_no"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError("「接着写」任务缺少目标岛民或楼号。") from exc
+        return _speaker_continue_messages(
+            service=service,
+            job=job,
+            thread=thread,
+            board=board,
+            posts=service.list_posts(thread.id),
+            candidates=candidates,
+            identity_id=identity_id,
+            from_no=from_no,
         )
     if job.kind in _REPLY_TASKS:
         posts = service.list_posts(job.target_id)

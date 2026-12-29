@@ -12,7 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, OptionList, Static, Switch, TextArea
 from textual.widgets.option_list import Option
 
-from .. import rss
+from .. import drafting, rss
 from ..activity import sample_delay_seconds
 from ..config import Settings
 from ..llm import LLMError, chat_completions_url
@@ -34,6 +34,63 @@ def _split_tags(text: str) -> list[str]:
 def _clip(text: str, limit: int) -> str:
     text = " ".join((text or "").split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _start_draft_continue(
+    screen: ModalScreen,
+    *,
+    error_id: str,
+    button_id: str,
+    thread_id: str | None = None,
+    reply_to_no: int | None = None,
+) -> None:
+    """Ask the model to continue the text already in #body, without sending it."""
+    area = screen.query_one("#body", TextArea)
+    text = area.text
+    ctx = _app(screen).ctx
+
+    def show_error(message: str) -> None:
+        screen.query_one(error_id, Static).update(Text(message, style="#ff7b72"))
+
+    if not text.strip():
+        show_error("先在正文里写几句话，再让 AI 接着写。")
+        return
+    if not ctx.ai_ready():
+        show_error("还没有设置 API Key。按 s 设置后再试。")
+        return
+    button = screen.query_one(button_id, Button)
+    button.disabled = True
+    button.label = "续写中…"
+    show_error("")
+
+    def finish_error(message: str) -> None:
+        if not screen.is_mounted:
+            return
+        button.disabled = False
+        button.label = "接着写"
+        show_error(message)
+
+    def finish_ok(continuation: str) -> None:
+        if not screen.is_mounted:
+            return
+        # Use the live textarea text so anything typed while waiting is not lost.
+        area.load_text(drafting.append_continuation(area.text, continuation))
+        area.move_cursor(area.document.end)
+        button.disabled = False
+        button.label = "接着写"
+        show_error("")
+
+    def work() -> None:
+        try:
+            continuation = drafting.continue_draft(
+                ctx, text, thread_id=thread_id, reply_to_no=reply_to_no
+            )
+        except Exception as exc:  # noqa: BLE001
+            screen.app.call_from_thread(finish_error, str(exc))
+        else:
+            screen.app.call_from_thread(finish_ok, continuation)
+
+    screen.run_worker(work, thread=True, group="draft-continue", exit_on_error=False)
 
 
 class SetupScreen(ModalScreen[bool]):
@@ -141,6 +198,7 @@ class NewBoardScreen(ModalScreen[str | None]):
     BINDINGS = [
         Binding("escape", "cancel", "取消", show=False),
         Binding("ctrl+s", "save", "保存", show=False),
+        Binding("ctrl+g", "continue_draft", "接着写", show=False),
     ]
 
     def compose(self) -> ComposeResult:
@@ -213,6 +271,7 @@ class NewThreadScreen(ModalScreen[str | None]):
                 yield Input(placeholder="例如 D:\\图片\\草稿.png，留空表示纯文字", id="image_path")
                 yield Static("", id="thread-error", classes="form-error")
             with Horizontal(classes="dialog-buttons"):
+                yield Button("接着写", id="continue_draft")
                 yield Button("发串", variant="primary", id="save")
                 yield Button("取消", id="cancel")
 
@@ -238,6 +297,15 @@ class NewThreadScreen(ModalScreen[str | None]):
             return
         self.dismiss(thread_id)
 
+    def action_continue_draft(self) -> None:
+        _start_draft_continue(
+            self, error_id="#thread-error", button_id="#continue_draft"
+        )
+
+    @on(Button.Pressed, "#continue_draft")
+    def _continue_clicked(self) -> None:
+        self.action_continue_draft()
+
     @on(Button.Pressed, "#save")
     def _save_clicked(self) -> None:
         self.action_save()
@@ -251,6 +319,7 @@ class ReplyScreen(ModalScreen[bool]):
     BINDINGS = [
         Binding("escape", "cancel", "取消", show=False),
         Binding("ctrl+s", "save", "发送", show=False),
+        Binding("ctrl+g", "continue_draft", "接着写", show=False),
     ]
 
     def __init__(self, thread_id: str, title: str, reply_to_no: int | None = None):
@@ -261,7 +330,7 @@ class ReplyScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog dialog-wide"):
-            target = f"回复 No.{self.reply_to_no} · " if self.reply_to_no is not None else "回复："
+            target = f"回复 No.{self.reply_to_no} · " if self.reply_to_no is not None else "直接发言 · "
             yield Static(f"{target}{self.title}", classes="dialog-title")
             yield Static(
                 (
@@ -277,6 +346,7 @@ class ReplyScreen(ModalScreen[bool]):
             yield Input(placeholder="例如 D:\\图片\\截图.png，留空表示纯文字", id="image_path")
             yield Static("", id="reply-error", classes="form-error")
             with Horizontal(classes="dialog-buttons"):
+                yield Button("接着写", id="continue_draft")
                 yield Button("发送", variant="primary", id="save")
                 yield Button("取消", id="cancel")
 
@@ -306,6 +376,19 @@ class ReplyScreen(ModalScreen[bool]):
             self.query_one("#reply-error", Static).update(Text(str(exc), style="#ff7b72"))
             return
         self.dismiss(True)
+
+    def action_continue_draft(self) -> None:
+        _start_draft_continue(
+            self,
+            error_id="#reply-error",
+            button_id="#continue_draft",
+            thread_id=self.thread_id,
+            reply_to_no=self.reply_to_no,
+        )
+
+    @on(Button.Pressed, "#continue_draft")
+    def _continue_clicked(self) -> None:
+        self.action_continue_draft()
 
     @on(Button.Pressed, "#save")
     def _save_clicked(self) -> None:
@@ -457,6 +540,17 @@ class ActivitySettingsScreen(ModalScreen[bool]):
 
                 yield Label("新闻版 RSS 自动轮询间隔（分钟，至少 5）")
                 yield Input(value=str(settings.rss_poll_minutes), id="rss_minutes")
+                yield Label("周报模板提示词（留空使用内置模板）")
+                yield TextArea(
+                    settings.weekly_report_template,
+                    id="weekly_template",
+                    placeholder="可用 {scope}、{period} 占位符；留空使用内置模板",
+                )
+                yield Static(
+                    "每期周报都会被存档并得到一个周报号；之后各版块的岛民可以读到它，并用 >>周报号 引用。"
+                    "模板里建议要求引用具体串号和楼层。",
+                    classes="hint",
+                )
                 yield Static("", id="rhythm-error", classes="form-error")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("保存", variant="primary", id="save")
@@ -500,6 +594,10 @@ class ActivitySettingsScreen(ModalScreen[bool]):
             settings.warm_stub_enabled = bool(self.query_one("#warm_stub", Switch).value)
             settings.warm_stub_probability = warm_pct / 100.0
             settings.rss_poll_minutes = int(rss_minutes)
+            template = self.query_one("#weekly_template", TextArea).text.strip()
+            if len(template) > 6000:
+                raise ValueError("周报模板提示词最多 6000 个字。")
+            settings.weekly_report_template = template
             ctx.save_settings(settings)
         except Exception as exc:  # noqa: BLE001
             self._error(str(exc))

@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from .util import new_thread_code, now_iso
+from .util import new_report_code, new_thread_code, now_iso
 
 
 SCHEMA = """
@@ -182,10 +182,40 @@ CREATE TABLE IF NOT EXISTS reports (
     scope_name TEXT NOT NULL DEFAULT '',
     stats_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
-    job_id TEXT
+    job_id TEXT,
+    code TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_reports_created ON reports(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS thread_cast (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    identity_id TEXT NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+    memory TEXT NOT NULL DEFAULT '',
+    first_spoke_at TEXT NOT NULL,
+    last_spoke_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, identity_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_cast_identity ON thread_cast(identity_id);
+
+CREATE TABLE IF NOT EXISTS thread_pending_replies (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    identity_id TEXT NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+    target_no INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, identity_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_pending_thread ON thread_pending_replies(thread_id);
+
+CREATE TABLE IF NOT EXISTS report_citations (
+    post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    report_id TEXT NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+    PRIMARY KEY (post_id, report_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_report_citations_report ON report_citations(report_id);
 """
 
 
@@ -205,7 +235,7 @@ DEFAULT_BOARDS: list[tuple[str, str, str, str]] = [
 ]
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "boards": [
@@ -225,6 +255,7 @@ COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     ],
     "jobs": [("run_after", "TEXT")],
     "posts": [("deleted_at", "TEXT"), ("edited_at", "TEXT")],
+    "reports": [("code", "TEXT")],
 }
 
 
@@ -365,6 +396,37 @@ class Database:
                         break
                 conn.execute("UPDATE threads SET code = ? WHERE id = ?", (code, row["id"]))
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_threads_code ON threads(code)")
+
+            # v0.5: remember islanders per thread and backfill existing posters.
+            conn.execute(
+                "INSERT OR IGNORE INTO thread_cast "
+                "(thread_id, identity_id, memory, first_spoke_at, last_spoke_at) "
+                "SELECT p.thread_id, p.author_id, '', MIN(p.created_at), MAX(p.created_at) "
+                "FROM posts p JOIN identities i ON i.id = p.author_id "
+                "WHERE i.kind != 'owner' GROUP BY p.thread_id, p.author_id"
+            )
+            conn.execute(
+                "UPDATE thread_cast SET memory = COALESCE(("
+                "SELECT t.op_persona FROM threads t WHERE t.id = thread_cast.thread_id "
+                "AND t.author_id = thread_cast.identity_id), '') "
+                "WHERE memory = '' AND EXISTS ("
+                "SELECT 1 FROM threads t WHERE t.id = thread_cast.thread_id "
+                "AND t.author_id = thread_cast.identity_id AND t.op_persona != '')"
+            )
+
+            # v0.5: weekly reports get their own 8-char citation code (W + 7 chars).
+            missing_report_codes = conn.execute(
+                "SELECT id FROM reports WHERE code IS NULL OR code = ''"
+            ).fetchall()
+            for row in missing_report_codes:
+                while True:
+                    code = new_report_code()
+                    clash_thread = conn.execute("SELECT 1 FROM threads WHERE code = ?", (code,)).fetchone()
+                    clash_report = conn.execute("SELECT 1 FROM reports WHERE code = ?", (code,)).fetchone()
+                    if clash_thread is None and clash_report is None:
+                        break
+                conn.execute("UPDATE reports SET code = ? WHERE id = ?", (code, row["id"]))
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_code ON reports(code)")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
         except BaseException:

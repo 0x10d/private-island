@@ -36,6 +36,7 @@ from .management import (
     EditPostScreen,
     MergeBoardsScreen,
     StyleManagerScreen,
+    SummonScreen,
     ThreadStyleScreen,
 )
 
@@ -99,8 +100,13 @@ def navigate_reference(screen: "Screen", reference: str) -> None:
     no = int(match.group(2)) if match.group(2) else None
     try:
         target = ctx.service.get_thread_by_code(code)
-    except ServiceError as exc:
-        app.notify(str(exc), severity="warning", timeout=4)
+    except ServiceError:
+        try:
+            report = ctx.service.get_report_by_code(code)
+        except ServiceError:
+            app.notify(f"找不到串号或周报号 {code}；它可能写错了，或对应的串已经被删除。", severity="warning", timeout=4)
+            return
+        app.push_screen(ReportsScreen(board_id=None, focus_report_id=report.id))
         return
     current_thread_id = getattr(screen, "thread_id", None)
     if current_thread_id == target.id:
@@ -264,7 +270,8 @@ class BoardsScreen(RefreshableScreen):
         guide = Text()
         guide.append("操作指引  ", style="bold #a9c8e0")
         guide.append("首页: ↑↓选版块 · Enter进入 · o操作(设定/合并/删除) · y文风 · r周报 · b新版块 · m我 · h历史 · t节奏 · s设置 · q退出\n", style="#8ea3b8")
-        guide.append("版块: n发串 · i起头 · e设定 · f RSS · t节奏   串页: ↑↓选楼 · r回复选中楼 · o操作(编辑/删除/留住) · w文风 · g叫岛民\n", style="#8ea3b8")
+        guide.append("版块: n发串 · i起头 · e设定 · f RSS · t节奏\n", style="#8ea3b8")
+        guide.append("串页: ↑↓选楼 · r回选中楼 · a直接发言 · c让TA接着写 · o编辑/删除/留住 · g让岛民写(可选人数) · w文风 · l楼主续写\n", style="#8ea3b8")
         guide.append("菜单/列表使用 ↑↓ + Enter；弹窗 Ctrl+S 保存、Esc 取消。底部始终显示本界面的快捷键提示。", style="#8ea3b8")
         self.query_one("#boards-guide", Static).update(guide)
         option_list = self.query_one("#board-list", OptionList)
@@ -656,10 +663,12 @@ class BoardScreen(RefreshableScreen):
 class ThreadScreen(RefreshableScreen):
     BINDINGS = [
         Binding("r", "reply", "回复选中楼"),
+        Binding("a", "speak", "直接发言"),
+        Binding("c", "continue_speaker", "让TA接着写"),
         Binding("o", "more", "更多操作"),
         Binding("w", "style", "本串文风"),
         Binding("l", "op_write", "楼主开始写"),
-        Binding("g", "summon", "再叫岛民"),
+        Binding("g", "summon", "让岛民写"),
         Binding("t", "retry", "重试"),
         Binding("p", "people", "岛民"),
         Binding("m", "me", "我的主页"),
@@ -732,6 +741,7 @@ class ThreadScreen(RefreshableScreen):
         thread = ctx.service.get_thread(self.thread_id)
         self._thread = thread
         posts = ctx.service.list_posts(self.thread_id)
+        cast = ctx.service.list_thread_cast(self.thread_id)
         state = ctx.service.thread_job_state(self.thread_id)
         settings = ctx.settings()
 
@@ -753,6 +763,20 @@ class ThreadScreen(RefreshableScreen):
                     f"\n楼主 {author} 的临时身份：{_clip(thread.op_persona, 120)}",
                     style="#a9c4d8",
                 )
+        if cast:
+            head.append(
+                "\n本串岛民：" + "、".join(member.code for member in cast),
+                style="#7f9db8",
+            )
+        pending_members = [member for member in cast if member.pending]
+        if pending_members:
+            head.append(
+                "\n待回应：" + "、".join(
+                    f"{member.code}（回 No.{member.pending_target_no}）"
+                    for member in pending_members
+                ),
+                style="#d9b45a",
+            )
         self.query_one("#thread-head", Static).update(head)
 
         post_signature = tuple(
@@ -854,7 +878,7 @@ class ThreadScreen(RefreshableScreen):
         child = self.query_one("#posts", ListView).highlighted_child
         return child.post if isinstance(child, PostCard) else None
 
-    def _open_reply_to(self, reply_to_no: int) -> None:
+    def _open_reply_to(self, reply_to_no: int | None) -> None:
         thread = self._thread
         if thread is None or thread.is_stub:
             self.app.notify("草稿还没成形，等它长出来再回复。", severity="warning", timeout=3)
@@ -863,6 +887,10 @@ class ThreadScreen(RefreshableScreen):
             ReplyScreen(self.thread_id, thread.title, reply_to_no=reply_to_no),
             self._after_reply_modal,
         )
+
+    def action_speak(self) -> None:
+        """Start a new floor without replying to any particular post."""
+        self._open_reply_to(None)
 
     def action_reply(self) -> None:
         thread = self._thread
@@ -887,6 +915,7 @@ class ThreadScreen(RefreshableScreen):
             ("edit", "编辑这条发言…"),
         ]
         if post.author_kind != "owner":
+            options.insert(1, ("continue_speaker", f"让 {post.author_code} 接着写这条发言"))
             options.append(("people", "查看这位岛民（可留住）"))
         if post.no == 1:
             options.append(("delete_thread", "删除整个串…"))
@@ -905,6 +934,8 @@ class ThreadScreen(RefreshableScreen):
     def _after_post_action(self, post: PostView, action: str | None) -> None:
         if action == "reply":
             self._open_reply_to(post.no)
+        elif action == "continue_speaker":
+            self._request_speaker_continue(post)
         elif action == "op_write":
             self.action_op_write()
         elif action == "edit":
@@ -985,6 +1016,31 @@ class ThreadScreen(RefreshableScreen):
             self.app.open_settings()
         asyncio.create_task(self.refresh_data())
 
+    def action_continue_speaker(self) -> None:
+        post = self._selected_post()
+        if post is None:
+            self.app.notify("先把光标移动到一条发言上。", timeout=2)
+            return
+        self._request_speaker_continue(post)
+
+    def _request_speaker_continue(self, post: PostView) -> None:
+        if post.author_kind == "owner":
+            self.app.notify("这是你自己的发言。请在自己的发帖输入框里用「接着写」续写草稿。", severity="warning", timeout=5)
+            return
+        ctx = _app(self).ctx
+        try:
+            ctx.service.request_speaker_continue(self.thread_id, post.no)
+        except Exception as exc:  # noqa: BLE001
+            self.app.notify(str(exc), severity="warning", timeout=4)
+            return
+        if ctx.ai_ready():
+            self.app.kick_generation()
+            self.app.notify(f"{post.author_code} 正在接着写 No.{post.no}……", timeout=2)
+        else:
+            self.app.notify("已记下。按 s 设置 API Key 后，岛民会开始续写。", severity="warning", timeout=5)
+            self.app.open_settings()
+        asyncio.create_task(self.refresh_data())
+
     def _select_floor(self, no: int) -> None:
         posts = _app(self).ctx.service.list_posts(self.thread_id)
         index = next((i for i, post in enumerate(posts) if post.no == no), None)
@@ -1002,15 +1058,21 @@ class ThreadScreen(RefreshableScreen):
         navigate_reference(self, reference)
 
     def action_summon(self) -> None:
+        pending = sum(1 for member in _app(self).ctx.service.list_thread_cast(self.thread_id) if member.pending)
+        self.app.push_screen(SummonScreen(pending_count=pending), self._after_summon_count)
+
+    def _after_summon_count(self, count: int | None) -> None:
+        if count is None:
+            return
         ctx = _app(self).ctx
         try:
-            ctx.service.request_manual_summon(self.thread_id)
+            ctx.service.request_manual_summon(self.thread_id, count)
         except Exception as exc:  # noqa: BLE001
             self.app.notify(str(exc), severity="warning", timeout=4)
             return
         if ctx.ai_ready():
             self.app.kick_generation()
-            self.app.notify("又叫来几位岛民……", timeout=2)
+            self.app.notify(f"已叫来 {count} 位岛民来写……", timeout=2)
         else:
             self.app.notify("已记下。按 s 设置 API Key 后，岛民会自动开始回复。", severity="warning", timeout=5)
         asyncio.create_task(self.refresh_data())
@@ -1314,11 +1376,12 @@ class ReportsScreen(RefreshableScreen):
         Binding("q", "back", "返回"),
     ]
 
-    def __init__(self, board_id: str | None = None):
+    def __init__(self, board_id: str | None = None, focus_report_id: str | None = None):
         super().__init__()
         self.board_id = board_id
         self._target_id = board_id or "global"
         self._reports: dict[str, Report] = {}
+        self._focus_report_id = focus_report_id
 
     def compose(self) -> ComposeResult:
         yield Static(id="report-head", classes="topbar")
@@ -1361,7 +1424,7 @@ class ReportsScreen(RefreshableScreen):
             prompt = Text()
             prompt.append(report.title, style="bold #e8f1fb")
             prompt.append(
-                f"   · {report.scope_name} · {report.period_start[:10]} ~ {report.period_end[:10]}"
+                f"   · 周报号 {report.code} · {report.scope_name} · {report.period_start[:10]} ~ {report.period_end[:10]}"
                 f" · {format_time(report.created_at)}",
                 style="#7e95ac",
             )
@@ -1370,7 +1433,14 @@ class ReportsScreen(RefreshableScreen):
         option_list.clear_options()
         if options:
             option_list.add_options(options)
-            option_list.highlighted = ids.index(old) if old in ids else 0
+            if old in ids:
+                chosen = ids.index(old)
+            elif self._focus_report_id in ids:
+                chosen = ids.index(self._focus_report_id)
+            else:
+                chosen = 0
+            self._focus_report_id = None
+            option_list.highlighted = chosen
             self._show_report(ids[option_list.highlighted or 0])
             if self.app.screen is self:
                 self.call_after_refresh(option_list.focus)
@@ -1391,7 +1461,7 @@ class ReportsScreen(RefreshableScreen):
         content = Text()
         content.append(report.title + "\n", style="bold #f3f8fd")
         content.append(
-            f"{report.scope_name} · {report.period_start[:10]} ~ {report.period_end[:10]} · "
+            f"周报号 {report.code} · {report.scope_name} · {report.period_start[:10]} ~ {report.period_end[:10]} · "
             f"生成于 {format_time(report.created_at)}\n",
             style="#7e95ac",
         )

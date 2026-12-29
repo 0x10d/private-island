@@ -122,7 +122,13 @@ class SmartFakeLLM:
         match = re.search(r"thread 必须是 \"(th_[0-9a-f]+)\"", joined)
         if match:
             thread_id = match.group(1)
-        if 'kind 是 "board_prompt"' in joined:
+        if 'kind 是 "draft_continue"' in joined:
+            payload = {
+                "schema": "island.content/v1",
+                "kind": "draft_continue",
+                "continuation": "接着刚才写到的地方，再补一句具体的话。",
+            }
+        elif 'kind 是 "board_prompt"' in joined:
             board = re.search(r'board 必须是 "([^"]+)"', joined)
             payload = {
                 "schema": "island.content/v1",
@@ -147,6 +153,23 @@ class SmartFakeLLM:
                 "body": "楼主接着上回继续写：这一次先把昨晚没说完的细节补上，再往下推一步。",
                 "persona": "同一个谨慎而好奇的写作者，喜欢从具体细节切入，关注日常里的反常之处。",
             }
+        elif "接着你在 No." in joined and "as 必须是" in joined:
+            as_match = re.search(r'as 必须是 (\{[^\n]+\})，reply_to 必须是 "no:(\d+)"', joined)
+            assert as_match, "speaker_continue prompt missing fixed as/reply_to"
+            payload = replies_bundle(
+                thread_id,
+                [
+                    {
+                        "ref": "r1",
+                        "as": json.loads(as_match.group(1)),
+                        "reply_to": f"no:{as_match.group(2)}",
+                        "body": "我又接着上一条补充了一点：刚才没说完的那部分，还有另一面。",
+                        "stance": "补充",
+                        "reason": "接着自己的话继续讲。",
+                        "memory": "同一个会接着自己话往下写的人。",
+                    }
+                ],
+            )
         elif 'kind 是 "weekly_report"' in joined:
             codes: list[str] = []
             for code in re.findall(r"串号 ([A-Z0-9]{8})", joined):
@@ -165,6 +188,36 @@ class SmartFakeLLM:
             }
         elif thread_id:
             payload = replies_bundle(thread_id)
+            pending = []
+            for match in re.finditer(r'as=(\{[^\n]+?\})，reply_to="no:(\d+)"', joined):
+                try:
+                    speaker = json.loads(match.group(1))
+                except ValueError:
+                    continue
+                if speaker not in [item[1] for item in pending]:
+                    pending.append((speaker, int(match.group(2))))
+            for index, (speaker, target_no) in enumerate(pending):
+                ref = (
+                    payload["items"][index]["ref"]
+                    if index < len(payload["items"])
+                    else f"p{index + 1}"
+                )
+                item = {
+                    "ref": ref,
+                    "as": speaker,
+                    "reply_to": f"no:{target_no}",
+                    "body": "我接着回你：刚才你回复我的那句，我想了想，还是想再说明白一点。",
+                    "stance": "补充",
+                    "reason": "被回复的岛民接回这个问题。",
+                }
+                if index < len(payload["items"]):
+                    payload["items"][index] = item
+                else:
+                    payload["items"].append(item)
+            if not pending and "「我」刚刚在最后发了一条回复" in joined:
+                cast_match = re.search(r'as 用 \{"type":"cast","code":"([a-z0-9]{6})"\}', joined)
+                if cast_match:
+                    payload["items"][0]["as"] = {"type": "cast", "code": cast_match.group(1)}
             if self.resident_code:
                 payload["items"].append(
                     {

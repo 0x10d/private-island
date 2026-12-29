@@ -49,6 +49,8 @@ class Settings:
     warm_stub_probability: float = 0.25
     rss_poll_minutes: int = 30
     owner_bio: str = ""
+    # Empty means the built-in weekly report template in prompts.py.
+    weekly_report_template: str = ""
 
 
 class SettingsStore:
@@ -96,6 +98,9 @@ class SettingsStore:
             ),
             rss_poll_minutes=int(number("rss_poll_minutes", defaults.rss_poll_minutes, 5, 1440)),
             owner_bio=text("owner_bio", defaults.owner_bio)[:800],
+            weekly_report_template=text(
+                "weekly_report_template", defaults.weekly_report_template
+            )[:6000],
         )
 
     def save(self, settings: Settings) -> None:
@@ -114,6 +119,7 @@ class SettingsStore:
             f"warm_stub_probability = {float(settings.warm_stub_probability)!r}\n"
             f"rss_poll_minutes = {int(settings.rss_poll_minutes)}\n"
             f"owner_bio = {json.dumps(settings.owner_bio.strip(), ensure_ascii=False)}\n"
+            f"weekly_report_template = {json.dumps(settings.weekly_report_template.strip(), ensure_ascii=False)}\n"
         )
         self.path.write_text(text, encoding="utf-8")
 

@@ -205,3 +205,21 @@ class Report:
     stats_json: str
     created_at: str
     job_id: str | None = None
+    code: str = ""
+
+
+@dataclass(slots=True)
+class ThreadCastMember:
+    """An islander remembered inside one thread (or a resident who posted there)."""
+
+    thread_id: str
+    identity_id: str
+    code: str
+    kind: str
+    memory: str
+    post_count: int
+    first_spoke_at: str
+    last_spoke_at: str
+    is_op: bool = False
+    pending: bool = False
+    pending_target_no: int | None = None

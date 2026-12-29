@@ -39,3 +39,8 @@ THREAD_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 def new_thread_code() -> str:
     """8-character, human-readable thread code used in >>CODE references."""
     return "".join(secrets.choice(THREAD_CODE_ALPHABET) for _ in range(8))
+
+
+def new_report_code() -> str:
+    """8-character id for saved weekly reports (starts with W for readability)."""
+    return "W" + "".join(secrets.choice(THREAD_CODE_ALPHABET) for _ in range(7))
