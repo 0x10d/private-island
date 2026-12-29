@@ -302,6 +302,10 @@ class Database:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 8000")
+        # Do not rely on the OS temp directory for sorts/indices: SQLite opens
+        # TEMP directly and reports "unable to open database file" if that
+        # directory is unavailable (seen with some venv/Windows launchers).
+        conn.execute("PRAGMA temp_store = MEMORY")
         return conn
 
     @contextmanager

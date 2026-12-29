@@ -361,3 +361,25 @@ def test_weekly_report_code_template_and_islander_citations(service):
     assert DEFAULT_WEEKLY_REPORT_TEMPLATE not in prompt4
     # Leave the queued job alone; this fixture is discarded.
     assert job4 is not None and job4.id == job4_id
+
+
+def test_database_temp_store_does_not_depend_on_os_temp_directory(tmp_path, monkeypatch):
+    db = Database(tmp_path / "island.db")
+    db.initialize()
+    service = IslandService(db)
+    _seed_cast(service)
+    with sqlite3.connect(db.path) as conn:
+        conn.execute("DELETE FROM thread_cast")
+        conn.commit()
+
+    # Reproduces the startup failure where SQLite's GROUP BY backfill needed a
+    # temp file and the venv Python could not create files in the OS TEMP dir.
+    missing = tmp_path / "missing-temp-directory"
+    monkeypatch.setenv("TEMP", str(missing))
+    monkeypatch.setenv("TMP", str(missing))
+    monkeypatch.setenv("TMPDIR", str(missing))
+    db.initialize()
+    with db.read() as conn:
+        assert conn.execute("PRAGMA temp_store").fetchone()[0] == 2  # MEMORY
+    with sqlite3.connect(db.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM thread_cast").fetchone()[0] == 2
